@@ -117,6 +117,10 @@ pub const ERANGE: i32 = 34;
 /// extensions are not allowed.
 pub const EADDRNOTAVAIL: i32 = 99;
 
+/// `EBADMSG`: a JSON-SEQ stream holds a byte where a record separator was
+/// expected, or an embedded NUL inside a record ([`seq_extract`]).
+pub const EBADMSG: i32 = 74;
+
 /// `DEPTH_MAX`
 pub const DEPTH_MAX: usize = 2048;
 
@@ -5736,6 +5740,158 @@ pub fn json_dashify(p: &mut Vec<u8>)
             p.set(i, b'-');
         }
         i += 1;
+    }
+}
+
+/// The first index `i` in `from..s.len()` with `s[i] == 0x1E` (ASCII record
+/// separator), or `None` (`memchr(q, 0x1E, l)` over the bytes from `from`).
+fn find_rs(s: &[u8], from: usize) -> (r: Option<usize>)
+    requires
+        from <= s.len(),
+    ensures
+        r matches Some(i) ==> from <= i < s.len(),
+{
+    let mut i = from;
+    while i < s.len()
+        invariant
+            from <= i <= s.len(),
+        decreases s.len() - i,
+    {
+        if s[i] == 0x1E {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether any byte of `s[from..to]` is NUL (`memchr(q, 0, m)`).
+fn has_nul_in(s: &[u8], from: usize, to: usize) -> (r: bool)
+    requires
+        from <= to <= s.len(),
+{
+    let mut i = from;
+    while i < to
+        invariant
+            from <= i <= to <= s.len(),
+        decreases to - i,
+    {
+        if s[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether every byte of `s[from..to]` is in `WHITESPACE` (`" \t\n\r"`), so
+/// that `strstrip()` would leave the record empty and upstream skips it. An
+/// empty range is whitespace-only.
+fn all_ws_in(s: &[u8], from: usize, to: usize) -> (r: bool)
+    requires
+        from <= to <= s.len(),
+{
+    let mut i = from;
+    while i < to
+        invariant
+            from <= i <= to <= s.len(),
+        decreases to - i,
+    {
+        let c = s[i];
+        if !(c == b' ' || c == b'\t' || c == b'\n' || c == b'\r') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// What [`seq_extract`] returns for one call.
+#[verifier::external_derive]
+#[derive(Debug)]
+pub struct SeqExtracted {
+    /// Upstream's return value: `Ok(Some(v))` for 1 (a value was read),
+    /// `Ok(None)` for 0 (the end of the stream, or — when `eol` is false — a
+    /// record not yet terminated by a record separator, so no value yet),
+    /// and `Err(e)` for a negative errno.
+    pub result: Result<Option<Variant>, i32>,
+    /// How far `*p` advanced (upstream's `*left` is `input.len()` minus
+    /// this): the leading record separators and whitespace-only records that
+    /// were skipped, plus the record that produced a value. Nothing of the
+    /// record that stopped the scan (a byte that is not a separator, an
+    /// unterminated tail, an embedded NUL, or one that failed to parse).
+    pub consumed: usize,
+}
+
+/// `json_seq_extract()`: read the next JSON value from the front of a
+/// RFC 7464 JSON-SEQ `input`, where each record is introduced by a `0x1E`
+/// record separator. `input` stands for the bytes upstream reads through
+/// `*p`/`*left`; the amount consumed is returned in [`SeqExtracted`] so the
+/// caller can advance past it (upstream moves `*p`/`*left`).
+///
+/// Whitespace-only records are skipped, as RFC 7464 suggests. When `eol` is
+/// true the buffer holds the end of the stream, so a record not terminated
+/// by a further separator is taken as the last record; when `eol` is false
+/// such a record is incomplete, and `Ok(None)` is returned without consuming
+/// it so the caller can read more and try again. A byte where a separator
+/// was expected, or an embedded NUL inside a record, gives `EBADMSG`; a
+/// record that does not parse gives the parse error, in each case without
+/// consuming that record.
+///
+/// `flags` are passed to [`parse`]; the manager uses `0` here.
+// port: src/libsystemd/sd-json/json-util.c json_seq_extract tested=json_differential
+pub fn seq_extract(input: &[u8], flags: u32, eol: bool) -> (r: SeqExtracted)
+    ensures
+        r.consumed <= input.len(),
+{
+    let mut off: usize = 0;
+    loop
+        invariant
+            off <= input.len(),
+        decreases input.len() - off,
+    {
+        if off >= input.len() {
+            // *left <= 0: nothing more, the last item in the stream.
+            return SeqExtracted { result: Ok(None), consumed: off };
+        }
+        if input[off] != 0x1E {
+            // A byte where a record separator was expected.
+            return SeqExtracted { result: Err(EBADMSG), consumed: off };
+        }
+        // Consume the record separator; the record runs to the next one, or
+        // (only when this is the end of the stream) to the end of the input.
+        let q = off + 1;
+        let end = match find_rs(input, q) {
+            Some(e) => e,
+            None =>
+                if eol {
+                    input.len()
+                } else {
+                    // Not terminated yet and more data may follow: wait,
+                    // without consuming this record.
+                    return SeqExtracted { result: Ok(None), consumed: off };
+                },
+        };
+        assert(q <= end <= input.len());
+        if has_nul_in(input, q, end) {
+            return SeqExtracted { result: Err(EBADMSG), consumed: off };
+        }
+        if all_ws_in(input, q, end) {
+            // An empty (whitespace-only) record: skip it and go on.
+            assert(end >= q);
+            off = end;
+            continue;
+        }
+        // The record has no embedded NUL, so `parse` reads all of it (it
+        // stops at the first NUL, which there is none of); trailing white
+        // space, which upstream strips before parsing, `parse` ignores too.
+        match parse(slice_subrange(input, q, end), flags).result {
+            Ok(v) => {
+                off = end;
+                return SeqExtracted { result: Ok(Some(v)), consumed: off };
+            },
+            Err(code) => return SeqExtracted { result: Err(code), consumed: off },
+        }
     }
 }
 

@@ -118,6 +118,23 @@
  * DELIM is "x" and hex of the delimiter's bytes (a C string, no NUL), or
  * "-" for the default single-NUL (varlink) delimiter. BUFFER and TEXT are
  * "x" and hex.
+ *
+ * The json-util.c JSON-SEQ extractor (L1.7, issue #313):
+ *
+ *   seqextract EOL BUFFER   Extract JSON values from BUFFER, a 0x1E-prefixed
+ *                           RFC 7464 (JSON-SEQ) stream, by calling
+ *                           json_seq_extract() in a loop until it stops:
+ *                             seqextract r=<term> n=<k> <m1> .. <mk> leftover=<len>:<hex>
+ *                           EOL is "0" or "1" (whether the buffer holds the
+ *                           end of the stream). <term> is 0 when extraction
+ *                           stops cleanly (end of stream, or an incomplete
+ *                           record when EOL is 0), else the negative errno
+ *                           that stopped it; <k> the number of values; each
+ *                           <mi> the value formatted with flags 0 as
+ *                           "<len>:<hex>"; the leftover is the bytes
+ *                           json_seq_extract() did not consume.
+ *
+ * BUFFER is "x" and hex (it may hold embedded NUL bytes).
  */
 
 #include <errno.h>
@@ -1436,6 +1453,61 @@ static void do_frameout(const char *delim_arg, const char *text_arg) {
         free(text);
 }
 
+/* seqextract EOL BUFFER: extract JSON-SEQ values from BUFFER with
+ * json_seq_extract() in a loop, printing each value, the terminating return
+ * value and the bytes left unconsumed. */
+static void do_seqextract(const char *eol_arg, const char *buf_arg) {
+        bool eol = strtol(eol_arg, NULL, 10) != 0;
+        size_t buf_n = 0;
+        char *buf = arg_bytes_n(buf_arg, &buf_n);
+        if (!buf) {
+                buf = calloc(1, 1);
+                if (!buf)
+                        exit(3);
+                buf_n = 0;
+        }
+
+        const char *p = buf;
+        size_t left = buf_n;
+
+        char *msgbuf = NULL;
+        size_t msglen = 0;
+        FILE *ms = open_memstream(&msgbuf, &msglen);
+        if (!ms)
+                exit(3);
+
+        int term = 0;
+        size_t nok = 0;
+        for (;;) {
+                sd_json_variant *v = NULL;
+                int r = json_seq_extract(&p, &left, 0, eol, &v);
+                if (r <= 0) {
+                        term = r;
+                        sd_json_variant_unref(v);
+                        break;
+                }
+
+                nok++;
+                fputc(' ', ms);
+                char *t = NULL;
+                int k = sd_json_variant_format(v, 0, &t);
+                fprintf(ms, "%d:", k);
+                for (int j = 0; j < k && k >= 0; j++)
+                        fprintf(ms, "%02x", (unsigned char) t[j]);
+                free(t);
+                sd_json_variant_unref(v);
+        }
+        fclose(ms);
+
+        printf("seqextract r=%d n=%zu%s leftover=%zu:", term, nok, msgbuf ?: "", left);
+        for (size_t j = 0; j < left; j++)
+                printf("%02x", (unsigned char) p[j]);
+        putchar('\n');
+
+        free(msgbuf);
+        free(buf);
+}
+
 int main(void) {
         char *line = NULL;
         size_t cap = 0;
@@ -1504,6 +1576,8 @@ int main(void) {
                         do_framein(argv[1], argv[2]);
                 else if (strcmp(argv[0], "frameout") == 0 && argc >= 3)
                         do_frameout(argv[1], argv[2]);
+                else if (strcmp(argv[0], "seqextract") == 0 && argc >= 3)
+                        do_seqextract(argv[1], argv[2]);
                 else {
                         fprintf(stderr, "unknown command %s\n", argv[0]);
                         return 2;
