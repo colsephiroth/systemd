@@ -150,6 +150,7 @@
 #include "sd-id128.h"
 #include "sd-json.h"
 
+#include "in-addr-util.h"
 #include "json-stream.h"
 #include "json-util.h"
 #include "log.h"
@@ -1089,6 +1090,9 @@ typedef union {
         int in;
         uid_t uid;
         struct iovec iov;
+        struct in_addr ina;
+        struct in6_addr in6a;
+        struct in_addr_data inad;
 } disp_slot;
 
 /* The callback for a DISPCODE, or NULL for "none"; *is_unsup / *is_var /
@@ -1126,6 +1130,9 @@ static sd_json_dispatch_callback_t disp_callback(const char *code, int *bad) {
         if (strcmp(code, "ub64") == 0)   return json_dispatch_unbase64_iovec;
         if (strcmp(code, "uhex") == 0)   return json_dispatch_unhex_iovec;
         if (strcmp(code, "uhex32") == 0) return json_dispatch_unhex_iovec32;
+        if (strcmp(code, "ina") == 0)    return json_dispatch_in_addr;
+        if (strcmp(code, "in6a") == 0)   return json_dispatch_in6_addr;
+        if (strcmp(code, "inad") == 0)   return json_dispatch_in_addr_data;
         if (strcmp(code, "none") == 0)  return NULL;
         *bad = 1;
         return NULL;
@@ -1184,6 +1191,20 @@ static void print_slot(const char *code, const disp_slot *s) {
                 printf("%zu:", s->iov.iov_len);
                 for (size_t i = 0; i < s->iov.iov_len; i++)
                         printf("%02x", ((const unsigned char*) s->iov.iov_base)[i]);
+        } else if (strcmp(code, "ina") == 0) {
+                const unsigned char *p = (const unsigned char*) &s->ina;
+                for (size_t i = 0; i < sizeof(struct in_addr); i++)
+                        printf("%02x", p[i]);
+        } else if (strcmp(code, "in6a") == 0) {
+                const unsigned char *p = (const unsigned char*) &s->in6a;
+                for (size_t i = 0; i < sizeof(struct in6_addr); i++)
+                        printf("%02x", p[i]);
+        } else if (strcmp(code, "inad") == 0) {
+                /* family, then the 16 bytes of the union in_addr_union. */
+                printf("%d:", s->inad.family);
+                const unsigned char *p = (const unsigned char*) &s->inad.address;
+                for (size_t i = 0; i < sizeof(union in_addr_union); i++)
+                        printf("%02x", p[i]);
         } else putchar('-'); /* none / unsupported */
 }
 
