@@ -1418,6 +1418,410 @@ fn matches_upstream_on_build() {
     oracle.compare("json build", &commands, &ours);
 }
 
+// `tools/oracle/json-oracle.c` drives the real C `sd_json_dispatch()` through
+// a fixed struct+table driver (no va_list is needed): a userdata buffer of
+// one slot per field, each field's `.offset` pointing at its slot, and the
+// slot formatted by its dispatcher after the call. Ours walks the object the
+// same way; every byte of the return value and the slots must match.
+
+/// The dispatchers the oracle knows, by their driver codes.
+const DISPCODES: &[&str] = &[
+    "cs", "s", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "dbl", "bool", "ibool", "tri", "var", "varn", "id128", "uid",
+    "unsup", "none",
+];
+
+/// The `.type` codes the oracle knows (`inv` is `_SD_JSON_VARIANT_TYPE_INVALID`).
+const TYPECODES: &[&str] = &["inv", "str", "int", "uint", "real", "num", "bool", "arr", "obj", "null"];
+
+/// Whether a dispatcher accepts a numeric string through `safe_ato*` — the
+/// fallback this port defers. Such a field must not be fed a bare JSON
+/// string that would reach the dispatcher (i.e. with `.type` `inv` or `str`).
+fn fallback_numeric(dcode: &str) -> bool {
+    matches!(dcode, "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "dbl" | "uid")
+}
+
+fn dispatcher_of(code: &str) -> Option<json::Dispatcher> {
+    use json::Dispatcher::*;
+    Some(match code {
+        "cs" => ConstString,
+        "s" => String,
+        "i8" => Int8,
+        "i16" => Int16,
+        "i32" => Int32,
+        "i64" => Int64,
+        "u8" => Uint8,
+        "u16" => Uint16,
+        "u32" => Uint32,
+        "u64" => Uint64,
+        "dbl" => Double,
+        "bool" => Stdbool,
+        "ibool" => Intbool,
+        "tri" => Tristate,
+        "var" => Variant,
+        "varn" => VariantNoref,
+        "id128" => Id128,
+        "uid" => UidGid,
+        "unsup" => Unsupported,
+        _ => return None,
+    })
+}
+
+fn jsontype_of(code: &str) -> Option<JsonType> {
+    Some(match code {
+        "str" => JsonType::String,
+        "int" => JsonType::Integer,
+        "uint" => JsonType::Unsigned,
+        "real" => JsonType::Real,
+        "num" => JsonType::Number,
+        "bool" => JsonType::Boolean,
+        "arr" => JsonType::Array,
+        "obj" => JsonType::Object,
+        "null" => JsonType::Null,
+        _ => return None,
+    })
+}
+
+/// A slot formatted exactly as the oracle's `print_slot()` does.
+fn fmt_slot(code: &str, slot: &json::Slot) -> String {
+    use json::Slot;
+    match (code, slot) {
+        ("cs" | "s", Slot::Str(o)) => o.as_ref().map_or_else(|| "-".to_owned(), |b| hex(b)),
+        ("i8" | "i16" | "i32" | "i64", Slot::I64(i)) => format!("{i}"),
+        ("u8" | "u16" | "u32" | "u64" | "uid", Slot::U64(u)) => format!("{u}"),
+        ("dbl", Slot::Real(o)) => format!("{:016x}", o.map_or(0x7ff8_0000_0000_0000u64, f64::to_bits)),
+        ("bool", Slot::Bool(b)) => u8::from(*b).to_string(),
+        ("ibool" | "tri", Slot::Int(i)) => format!("{i}"),
+        ("var" | "varn", Slot::Var(o)) => o.as_ref().map_or_else(|| "-".to_owned(), fmt0),
+        ("id128", Slot::Id128(id)) => id.iter().map(|b| format!("{b:02x}")).collect(),
+        // "none" / "unsup" (Slot::Unit), or an unreachable variant mismatch.
+        _ => "-".to_owned(),
+    }
+}
+
+type FieldSpec = (Vec<u8>, &'static str, &'static str, u32);
+
+/// The oracle command and our line for one dispatch: an object (`None` is a
+/// NULL variant, which dispatch treats as an empty object), the global flags,
+/// and the table fields.
+fn dispatch_line(obj: Option<&[u8]>, gflags: u32, fields: &[FieldSpec]) -> (String, String) {
+    let objtok = obj.map_or_else(|| "-".to_owned(), hex);
+    let mut cmd = format!("dispatch {gflags} {objtok} {}", fields.len());
+    for (name, tcode, dcode, fflags) in fields {
+        cmd.push(' ');
+        cmd.push_str(&format!("{}:{tcode}:{dcode}:{fflags}", rawhex(name)));
+    }
+
+    let table: Vec<json::DispatchField> = fields
+        .iter()
+        .map(|(name, tcode, dcode, fflags)| json::DispatchField {
+            name: name.clone(),
+            typ: jsontype_of(tcode),
+            dispatcher: dispatcher_of(dcode),
+            flags: *fflags,
+        })
+        .collect();
+    let object = match obj {
+        Some(t) => json::parse(t, 0).result.expect("dispatch object parses"),
+        None => Variant::Object(Vec::new()),
+    };
+    let d = json::dispatch(&object, &table, gflags);
+    let mut line = format!("dispatch r={}", match d.result {
+        Ok(x) => x,
+        Err(e) => -e,
+    });
+    for ((_, _, dcode, _), slot) in fields.iter().zip(d.slots.iter()) {
+        line.push(' ');
+        line.push_str(&fmt_slot(dcode, slot));
+    }
+    (cmd, line)
+}
+
+fn quote(b: &[u8]) -> Vec<u8> {
+    let mut v = vec![b'"'];
+    v.extend_from_slice(b);
+    v.push(b'"');
+    v
+}
+
+/// A JSON string / array / object value for a dispatch field.
+fn gen_dispatch_string_value(rng: &mut Rng) -> Vec<u8> {
+    match rng.below(6) {
+        0 => quote(rng.pick::<[u8]>(BWORDS)),
+        1 => b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
+        2 => b"\"12345678-9abc-def0-1234-56789abcdef0\"".to_vec(),
+        3 => b"\"5\"".to_vec(),
+        4 => b"\"zzz\"".to_vec(),
+        _ => quote(b""),
+    }
+}
+
+/// A JSON value text for a dispatch field. When `allow_string` is false a
+/// bare string is never produced (the deferred `safe_ato*` fallback).
+fn gen_dispatch_value(rng: &mut Rng, allow_string: bool) -> Vec<u8> {
+    if allow_string && rng.chance(3) {
+        return gen_dispatch_string_value(rng);
+    }
+    match rng.below(26) {
+        0 => b"null".to_vec(),
+        1 => b"true".to_vec(),
+        2 => b"false".to_vec(),
+        3 => b"0".to_vec(),
+        4 => b"1".to_vec(),
+        5 => b"-1".to_vec(),
+        6 => b"127".to_vec(),
+        7 => b"128".to_vec(),
+        8 => b"255".to_vec(),
+        9 => b"256".to_vec(),
+        10 => b"-129".to_vec(),
+        11 => b"32768".to_vec(),
+        12 => b"65536".to_vec(),
+        13 => b"2147483648".to_vec(),
+        14 => b"4294967295".to_vec(),
+        15 => b"4294967296".to_vec(),
+        16 => b"18446744073709551615".to_vec(),
+        17 => b"9223372036854775807".to_vec(),
+        18 => b"3.14".to_vec(),
+        19 => b"-0.5".to_vec(),
+        20 => b"1000".to_vec(),
+        21 => b"65535".to_vec(),
+        22 => b"[\"a\",\"b\"]".to_vec(),
+        23 => b"[\"a\",1]".to_vec(),
+        24 => b"[]".to_vec(),
+        _ => b"{}".to_vec(),
+    }
+}
+
+fn gen_gflags(rng: &mut Rng) -> u32 {
+    // Never SD_JSON_STRICT globally: it would reach string fields, whose
+    // STRICT check (string_is_safe) is deferred.
+    let mut f = 0;
+    if rng.chance(3) {
+        f |= json::DISPATCH_PERMISSIVE;
+    }
+    if rng.chance(3) {
+        f |= json::DISPATCH_ALLOW_EXTENSIONS;
+    }
+    if rng.chance(5) {
+        f |= json::DISPATCH_NULLABLE;
+    }
+    if rng.chance(5) {
+        f |= json::DISPATCH_REFUSE_NULL;
+    }
+    if rng.chance(4) {
+        f |= json::DISPATCH_NULL_TO_ZERO;
+    }
+    f
+}
+
+fn gen_fflags(rng: &mut Rng, dcode: &str) -> u32 {
+    let mut f = 0;
+    if rng.chance(3) {
+        f |= json::DISPATCH_MANDATORY;
+    }
+    if rng.chance(5) {
+        f |= json::DISPATCH_NULLABLE;
+    }
+    if rng.chance(6) {
+        f |= json::DISPATCH_REFUSE_NULL;
+    }
+    if rng.chance(4) {
+        f |= json::DISPATCH_NULL_TO_ZERO;
+    }
+    if rng.chance(4) {
+        f |= json::DISPATCH_PERMISSIVE;
+    }
+    // STRICT only where its handling is ported (not string).
+    if !matches!(dcode, "cs" | "s") && rng.chance(4) {
+        f |= json::DISPATCH_STRICT;
+    }
+    f
+}
+
+fn dispatch_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
+    let mut specs: Vec<(Option<Vec<u8>>, u32, Vec<FieldSpec>)> = Vec::new();
+
+    for _ in 0..16000 {
+        let nfields = 1 + rng.below(4);
+        let mut fields: Vec<FieldSpec> = Vec::new();
+        for _ in 0..nfields {
+            let name = rng.pick::<[u8]>(BKEYS).to_vec();
+            let dcode: &str = rng.pick(DISPCODES);
+            let tcode: &str = rng.pick(TYPECODES);
+            let ff = gen_fflags(rng, dcode);
+            fields.push((name, tcode, dcode, ff));
+        }
+        let gf = gen_gflags(rng);
+        match rng.below(12) {
+            0 => specs.push((None, gf, fields)),
+            1 => specs.push((Some(b"[]".to_vec()), gf, fields)),
+            2 => specs.push((Some(b"5".to_vec()), gf, fields)),
+            3 => specs.push((Some(b"null".to_vec()), gf, fields)),
+            4 => specs.push((Some(b"\"x\"".to_vec()), gf, fields)),
+            _ => {
+                let mut text = vec![b'{'];
+                let mut used: Vec<Vec<u8>> = Vec::new();
+                let mut first = true;
+                for _ in 0..rng.below(5) {
+                    let key: Vec<u8> = if rng.chance(4) {
+                        rng.pick::<[u8]>(BKEYS).to_vec()
+                    } else {
+                        fields[rng.below(fields.len())].0.clone()
+                    };
+                    if used.iter().any(|u| u == &key) {
+                        continue;
+                    }
+                    used.push(key.clone());
+                    let allow = match fields.iter().find(|f| f.0 == key) {
+                        Some(f) => !(fallback_numeric(f.2) && matches!(f.1, "inv" | "str")),
+                        None => true,
+                    };
+                    let val = gen_dispatch_value(rng, allow);
+                    if !first {
+                        text.push(b',');
+                    }
+                    first = false;
+                    text.extend_from_slice(&quote(&key));
+                    text.push(b':');
+                    text.extend_from_slice(&val);
+                }
+                text.push(b'}');
+                specs.push((Some(text), gf, fields));
+            }
+        }
+    }
+
+    // Hand-written cases, one per branch, named by their expected outcome.
+    let f = |name: &[u8], t: &'static str, d: &'static str, fl: u32| -> FieldSpec { (name.to_vec(), t, d, fl) };
+    let obj = |t: &[u8]| Some(t.to_vec());
+    // unsupported field present -> EINVAL.
+    specs.push((obj(b"{\"a\":1}"), 0, vec![f(b"a", "inv", "unsup", 0)]));
+    // mandatory field missing -> ENXIO; present -> handled.
+    specs.push((obj(b"{}"), 0, vec![f(b"a", "inv", "i64", json::DISPATCH_MANDATORY)]));
+    specs.push((obj(b"{\"a\":7}"), 0, vec![f(b"a", "inv", "i64", json::DISPATCH_MANDATORY)]));
+    // type mismatch -> EINVAL; with NULLABLE a null passes.
+    specs.push((obj(b"{\"a\":\"s\"}"), 0, vec![f(b"a", "int", "i64", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "int", "i64", json::DISPATCH_NULLABLE)]));
+    // refuse-null -> EINVAL.
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "i64", json::DISPATCH_REFUSE_NULL)]));
+    // unknown field -> EADDRNOTAVAIL; with ALLOW_EXTENSIONS -> ok.
+    specs.push((obj(b"{\"z\":1}"), 0, vec![f(b"a", "inv", "i64", 0)]));
+    specs.push((obj(b"{\"z\":1}"), json::DISPATCH_ALLOW_EXTENSIONS, vec![f(b"a", "inv", "i64", 0)]));
+    // range errors.
+    specs.push((obj(b"{\"a\":128}"), 0, vec![f(b"a", "inv", "i8", 0)]));
+    specs.push((obj(b"{\"a\":256}"), 0, vec![f(b"a", "inv", "u8", 0)]));
+    specs.push((obj(b"{\"a\":4294967296}"), 0, vec![f(b"a", "inv", "u32", 0)]));
+    // STRICT reserved value -> ERANGE.
+    specs.push((obj(b"{\"a\":18446744073709551615}"), 0, vec![f(b"a", "inv", "u64", json::DISPATCH_STRICT)]));
+    // uid validity.
+    specs.push((obj(b"{\"a\":4294967295}"), 0, vec![f(b"a", "inv", "uid", 0)]));
+    specs.push((obj(b"{\"a\":65535}"), 0, vec![f(b"a", "inv", "uid", 0)]));
+    specs.push((obj(b"{\"a\":1000}"), 0, vec![f(b"a", "inv", "uid", 0)]));
+    // id128 valid and invalid.
+    specs.push((obj(b"{\"a\":\"0123456789abcdef0123456789abcdef\"}"), 0, vec![f(b"a", "inv", "id128", 0)]));
+    specs.push((obj(b"{\"a\":\"nope\"}"), 0, vec![f(b"a", "inv", "id128", 0)]));
+    // double: real, null (NaN), string-formatted is deferred so not tested.
+    specs.push((obj(b"{\"a\":2.5}"), 0, vec![f(b"a", "inv", "dbl", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "dbl", 0)]));
+    // null numeric defaults, with and without NULL_TO_ZERO.
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "i32", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "u16", json::DISPATCH_NULL_TO_ZERO)]));
+    // variant / variant_noref store the value.
+    specs.push((obj(b"{\"a\":[1,2]}"), 0, vec![f(b"a", "inv", "var", 0)]));
+    specs.push((obj(b"{\"a\":{\"k\":1}}"), 0, vec![f(b"a", "inv", "varn", 0)]));
+    // a field with no callback: marked present, nothing written.
+    specs.push((obj(b"{\"a\":1}"), 0, vec![f(b"a", "inv", "none", 0)]));
+    // several fields together.
+    specs.push((
+        obj(b"{\"a\":\"hi\",\"b\":true,\"c\":[\"p\",\"q\"]}"),
+        0,
+        vec![f(b"a", "str", "s", 0), f(b"b", "bool", "bool", 0), f(b"c", "inv", "var", 0)],
+    ));
+
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+    for (o, gf, fields) in &specs {
+        let (c, line) = dispatch_line(o.as_deref(), *gf, fields);
+        commands.push(c);
+        ours.push(line);
+    }
+    (commands, ours)
+}
+
+#[test]
+fn matches_upstream_on_dispatch() {
+    let Some(oracle) = BusOracle::json_from_env(0) else { return };
+    let mut rng = Rng(oracle.seed ^ 0x0003_0b00);
+    let (commands, ours) = dispatch_cases(&mut rng);
+    let exact = |s: &str| ours.iter().filter(|l| l.as_str() == s).count();
+    let starts = |p: &str| ours.iter().filter(|l| l.starts_with(p)).count();
+    let ok = starts("dispatch r=0") + starts("dispatch r=1") + starts("dispatch r=2") + starts("dispatch r=3");
+    let einval = starts("dispatch r=-22");
+    let enxio = exact("dispatch r=-6 0");
+    let eaddr = starts("dispatch r=-99");
+    let erange = starts("dispatch r=-34");
+    eprintln!(
+        "json dispatch: {} cases; {ok} handled / {einval} EINVAL / {enxio} ENXIO / {eaddr} EADDRNOTAVAIL / {erange} ERANGE",
+        commands.len(),
+    );
+    assert!(ok > 0, "no dispatch succeeded");
+    assert!(einval > 0 && enxio > 0 && eaddr > 0 && erange > 0, "dispatch corpus missed a branch");
+    oracle.compare("json dispatch", &commands, &ours);
+}
+
+// `tools/oracle/json-oracle.c` runs `json_dashify()` / `json_underscorify()`
+// over the same byte strings; both stop at the first NUL (a C string).
+
+const DASH_BYTES: &[u8] = b"-+_abZ09/.=:\xc3\xa9 ";
+
+fn gen_dash_word(rng: &mut Rng) -> Vec<u8> {
+    let len = rng.below(10);
+    (0..len).map(|_| DASH_BYTES[rng.below(DASH_BYTES.len())]).collect()
+}
+
+/// Our line for a dashify/underscorify command, matching the oracle (which
+/// prints `strlen` bytes, i.e. up to the first NUL).
+fn dash_line(cmd: &str, input: &[u8]) -> (String, String) {
+    let mut p = input.to_vec();
+    if cmd == "dashify" {
+        json::json_dashify(&mut p);
+    } else {
+        json::json_underscorify(&mut p);
+    }
+    let end = p.iter().position(|&b| b == 0).unwrap_or(p.len());
+    let out = &p[..end];
+    (format!("{cmd} {}", hex(input)), format!("{cmd} {}:{}", out.len(), &hex(out)[1..]))
+}
+
+fn dash_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+    let mut push = |cmd: &str, input: &[u8]| {
+        let (c, o) = dash_line(cmd, input);
+        commands.push(c);
+        ours.push(o);
+    };
+    for _ in 0..4000 {
+        let w = gen_dash_word(rng);
+        push("dashify", &w);
+        push("underscorify", &w);
+    }
+    // Hand-written: each special byte, an embedded NUL (stop there), empty.
+    for w in [&b""[..], b"-", b"+", b"_", b"a-b+c_d", b"no_special", b"x\x00-y", b"\x00"] {
+        push("dashify", w);
+        push("underscorify", w);
+    }
+    (commands, ours)
+}
+
+#[test]
+fn matches_upstream_on_dashify() {
+    let Some(oracle) = BusOracle::json_from_env(0) else { return };
+    let mut rng = Rng(oracle.seed ^ 0x0003_0b0d);
+    let (commands, ours) = dash_cases(&mut rng);
+    eprintln!("json dashify/underscorify: {} cases", commands.len());
+    oracle.compare("json dashify/underscorify", &commands, &ours);
+}
+
 /// Whether two values are the same, but for the last bits of a real.
 fn same(a: &Variant, b: &Variant) -> bool {
     match (a, b) {
