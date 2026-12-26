@@ -285,24 +285,44 @@ pub fn parse_string(s: &[u8], start: usize) -> (r: Result<(Vec<u8>, usize), i32>
     }
 }
 
-/// `json_format_string()` without colors: `q` between quotes, with the
-/// quote, the backslash and everything below 0x20 escaped.
-// port: src/libsystemd/sd-json/sd-json.c json_format_string partial
-pub fn format_string(out: &mut Vec<u8>, q: &[u8])
+/// Appends a byte sequence that may hold control characters, such as an
+/// ANSI colour escape. Leaves what was written before alone and makes no
+/// claim about what it adds (`extends(.., false, ..)`), so a caller keeps
+/// no "one line" guarantee once it has run.
+fn push_ansi(out: &mut Vec<u8>, seq: &[u8])
+    ensures
+        old(out).len() <= final(out).len(),
+        forall|k: int| 0 <= k < old(out).len() ==> #[trigger] final(out)[k] == old(out)[k],
+{
+    out.extend_from_slice(seq);
+    assert(forall|k: int| 0 <= k < old(out).len() ==> out[k] == old(out)[k]);
+}
+
+/// `json_format_string()`: `q` between quotes, with the quote, the
+/// backslash and everything below 0x20 escaped. When `color`, the content
+/// between the quotes is wrapped in `ANSI_GREEN` … `ANSI_NORMAL`
+/// (upstream's `ansi_green()` with colours enabled, then `ANSI_NORMAL`),
+/// which puts control bytes in the output, so the "no byte below 0x20"
+/// guarantee holds only without colour.
+// port: src/libsystemd/sd-json/sd-json.c json_format_string tested=json_differential
+pub fn format_string(out: &mut Vec<u8>, q: &[u8], color: bool)
     ensures
         final(out).len() >= old(out).len() + q.len() + 2,
         forall|k: int| 0 <= k < old(out).len() ==> #[trigger] final(out)[k] == old(out)[k],
-        forall|k: int| old(out).len() <= k < final(out).len() ==> #[trigger] final(out)[k] >= 0x20,
+        !color ==> forall|k: int| old(out).len() <= k < final(out).len() ==> #[trigger] final(out)[k] >= 0x20,
 {
     let ghost before = out@;
     out.push(b'"');
+    if color {
+        push_ansi(out, ANSI_GREEN.as_slice());
+    }
     let mut i = 0;
     while i < q.len()
         invariant
             i <= q.len(),
             out.len() >= before.len() + i + 1,
             forall|k: int| 0 <= k < before.len() ==> #[trigger] out[k] == before[k],
-            forall|k: int| before.len() <= k < out.len() ==> #[trigger] out[k] >= 0x20,
+            !color ==> forall|k: int| before.len() <= k < out.len() ==> #[trigger] out[k] >= 0x20,
         decreases q.len() - i,
     {
         let c = q[i];
@@ -339,6 +359,9 @@ pub fn format_string(out: &mut Vec<u8>, q: &[u8])
             out.push(c);
         }
         i += 1;
+    }
+    if color {
+        push_ansi(out, ANSI_NORMAL.as_slice());
     }
     out.push(b'"');
 }
@@ -1241,11 +1264,60 @@ pub fn parse(input: &[u8], flags: u32) -> (r: Parsed)
         return Parsed { result: Err(ENODATA), position: None };
     }
     let mut lx = Lexer { pos: 0, post: false, line: 1, column: 1 };
-    let result = parse_internal(slice_subrange(input, 0, n), flags, &mut lx);
+    let result = parse_internal(slice_subrange(input, 0, n), flags, &mut lx, false);
     Parsed { result, position: Some((lx.line, lx.column)) }
 }
 
-fn parse_internal(s: &[u8], flags: u32, lx: &mut Lexer) -> (r: Result<Variant, i32>)
+/// What [`parse_continue`] returns: the value, where reading stopped, and
+/// how many bytes of `input` were read (the byte after the value, which
+/// [`parse_continue`] is called from again).
+#[verifier::external_derive]
+#[derive(Debug, PartialEq)]
+pub struct Continued {
+    /// The value, or the errno as a positive number.
+    pub result: Result<Variant, i32>,
+    /// Line and column where reading stopped.
+    pub position: (u32, u32),
+    /// Bytes of `input` read, up to its first NUL.
+    pub consumed: usize,
+}
+
+/// `sd_json_parse_continue()`: parse one value from the front of `input`
+/// (up to its first NUL) and report the byte after it, so the next call
+/// starts there. Unlike [`parse`] it does not require the text to end
+/// after the value, and does not special-case an empty input (upstream's
+/// `sd_json_parse_with_source_continue()` skips the `isempty()` check):
+/// nothing but white space left gives `EINVAL`, as the end token is then
+/// read where a value was expected.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_parse_continue tested=json_differential
+// port: src/libsystemd/sd-json/sd-json.c sd_json_parse_with_source_continue tested=json_differential
+pub fn parse_continue(input: &[u8], flags: u32) -> (r: Continued)
+    ensures
+        match r.result {
+            Ok(v) => {
+                &&& valid(v)
+                &&& nested_within(v, DEPTH_MAX as int)
+                &&& kind_ok(v, has_flag(flags, PARSE_MUST_BE_OBJECT), has_flag(flags, PARSE_MUST_BE_ARRAY))
+            },
+            Err(e) => e == EINVAL || e == ELNRNG || e == ENOTUNIQ || e == EUCLEAN,
+        },
+        r.consumed <= input.len(),
+{
+    let mut n = 0;
+    while n < input.len() && input[n] != 0
+        invariant
+            n <= input.len(),
+        decreases input.len() - n,
+    {
+        n += 1;
+    }
+    let mut lx = Lexer { pos: 0, post: false, line: 1, column: 1 };
+    let result = parse_internal(slice_subrange(input, 0, n), flags, &mut lx, true);
+    assert(lx.pos <= n);
+    Continued { result, position: (lx.line, lx.column), consumed: lx.pos }
+}
+
+fn parse_internal(s: &[u8], flags: u32, lx: &mut Lexer, continue_end: bool) -> (r: Result<Variant, i32>)
     requires
         old(lx).pos <= s.len(),
     ensures
@@ -1257,6 +1329,7 @@ fn parse_internal(s: &[u8], flags: u32, lx: &mut Lexer) -> (r: Result<Variant, i
             },
             Err(e) => e == EINVAL || e == ELNRNG || e == ENOTUNIQ || e == EUCLEAN,
         },
+        final(lx).pos <= s.len(),
 {
     let must_be_object = flags & PARSE_MUST_BE_OBJECT != 0;
     let must_be_array = flags & PARSE_MUST_BE_ARRAY != 0;
@@ -1271,6 +1344,18 @@ fn parse_internal(s: &[u8], flags: u32, lx: &mut Lexer) -> (r: Result<Variant, i
             must_be_array == has_flag(flags, PARSE_MUST_BE_ARRAY),
         decreases s.len() - lx.pos,
     {
+        // `sd_json_parse_continue()`: stop once one top-level value is in
+        // hand, before the end token, leaving `lx.pos` at the byte after
+        // it. The value is the sole element of the top frame, exactly as
+        // the `Token::End` arm takes it.
+        if continue_end && outer.len() == 0 {
+            if let Expect::End = inner.expect {
+                return match inner.elements.pop() {
+                    Some(v) => Ok(v),
+                    None => Err(EINVAL),
+                };
+            }
+        }
         let token = match tokenize(s, lx) {
             Ok((token, _, _)) => token,
             Err(e) => return Err(e),
@@ -1419,11 +1504,31 @@ pub const FORMAT_NEWLINE: u32 = 1 << 1;
 /// `SD_JSON_FORMAT_PRETTY`
 pub const FORMAT_PRETTY: u32 = 1 << 2;
 
+/// `SD_JSON_FORMAT_COLOR`: wrap scalars and strings in ANSI colour
+/// sequences. Upstream's `ansi_green()`, `ansi_highlight_blue()` and the
+/// like only emit when `colors_enabled()` (an environment and tty check);
+/// here the flag means colours on, as upstream behaves with
+/// `SYSTEMD_COLORS` set. `SD_JSON_FORMAT_COLOR_AUTO` (`1 << 5`), which
+/// consults the environment, is not here: that choice is I/O.
+pub const FORMAT_COLOR: u32 = 1 << 4;
+
 /// `SD_JSON_FORMAT_SSE`
 pub const FORMAT_SSE: u32 = 1 << 7;
 
 /// `SD_JSON_FORMAT_SEQ`
 pub const FORMAT_SEQ: u32 = 1 << 8;
+
+/// `ANSI_GREEN` (`\x1b[0;32m`): the colour of a string, between its quotes.
+pub const ANSI_GREEN: [u8; 7] = [0x1b, b'[', b'0', b';', b'3', b'2', b'm'];
+
+/// `ANSI_HIGHLIGHT_BLUE` (`\x1b[0;1;34m`): the colour of a number.
+pub const ANSI_HIGHLIGHT_BLUE: [u8; 9] = [0x1b, b'[', b'0', b';', b'1', b';', b'3', b'4', b'm'];
+
+/// `ANSI_HIGHLIGHT` (`\x1b[0;1;39m`): the colour of `true`, `false` and `null`.
+pub const ANSI_HIGHLIGHT: [u8; 9] = [0x1b, b'[', b'0', b';', b'1', b';', b'3', b'9', b'm'];
+
+/// `ANSI_NORMAL` (`\x1b[0m`): ends a colour sequence.
+pub const ANSI_NORMAL: [u8; 4] = [0x1b, b'[', b'0', b'm'];
 
 /// `DECIMAL_DIG` of the C library: the digits that tell any two `long
 /// double` apart, which upstream prints of every real. 21 where a `long
@@ -1612,38 +1717,68 @@ spec fn none_real(o: Open) -> bool {
 
 /// Writes a value, or the beginning of one that has elements, which is
 /// returned.
-fn begin_value<'a>(out: &mut Vec<u8>, v: &'a Variant, pretty: bool) -> (r: Option<Open<'a>>)
+fn begin_value<'a>(out: &mut Vec<u8>, v: &'a Variant, pretty: bool, color: bool) -> (r: Option<Open<'a>>)
     ensures
-        extends(old(out)@, final(out)@, no_real(*v), pretty),
+        extends(old(out)@, final(out)@, no_real(*v) && !color, pretty),
         r matches Some(o) ==> o.next == 0 && steps(*v) == 2 + steps_from(*o.elements, 0) && (no_real(*v) ==> none_real(o)),
 {
     let (elements, object) = match v {
         Variant::Null => {
+            if color {
+                push_ansi(out, ANSI_HIGHLIGHT.as_slice());
+            }
             push_text(out, [b'n', b'u', b'l', b'l'].as_slice());
+            if color {
+                push_ansi(out, ANSI_NORMAL.as_slice());
+            }
             return None;
         },
         Variant::Boolean(b) => {
+            if color {
+                push_ansi(out, ANSI_HIGHLIGHT.as_slice());
+            }
             if *b {
                 push_text(out, [b't', b'r', b'u', b'e'].as_slice());
             } else {
                 push_text(out, [b'f', b'a', b'l', b's', b'e'].as_slice());
             }
+            if color {
+                push_ansi(out, ANSI_NORMAL.as_slice());
+            }
             return None;
         },
         Variant::Integer(i) => {
+            if color {
+                push_ansi(out, ANSI_HIGHLIGHT_BLUE.as_slice());
+            }
             push_integer(out, *i);
+            if color {
+                push_ansi(out, ANSI_NORMAL.as_slice());
+            }
             return None;
         },
         Variant::Unsigned(u) => {
+            if color {
+                push_ansi(out, ANSI_HIGHLIGHT_BLUE.as_slice());
+            }
             push_unsigned(out, *u);
+            if color {
+                push_ansi(out, ANSI_NORMAL.as_slice());
+            }
             return None;
         },
         Variant::Real(d) => {
+            if color {
+                push_ansi(out, ANSI_HIGHLIGHT_BLUE.as_slice());
+            }
             format_real(out, *d);
+            if color {
+                push_ansi(out, ANSI_NORMAL.as_slice());
+            }
             return None;
         },
         Variant::String(s) => {
-            format_string(out, s.as_slice());
+            format_string(out, s.as_slice(), color);
             return None;
         },
         Variant::Array(e) => (e, false),
@@ -1672,20 +1807,22 @@ fn begin_value<'a>(out: &mut Vec<u8>, v: &'a Variant, pretty: bool) -> (r: Optio
     Some(Open { elements, object, next: 0 })
 }
 
-/// `json_format()` without colors, sources and censoring. It keeps its
-/// own stack, so that a deep value costs memory and no call depth.
+/// `json_format()` without sources and censoring. It keeps its own stack,
+/// so that a deep value costs memory and no call depth. `color` wraps each
+/// scalar and string in ANSI sequences; the structure (brackets, commas,
+/// colons, whitespace) stays uncoloured, as upstream has it.
 // port: src/libsystemd/sd-json/sd-json.c json_format partial
-fn format_into(out: &mut Vec<u8>, root: &Variant, pretty: bool)
+fn format_into(out: &mut Vec<u8>, root: &Variant, pretty: bool, color: bool)
     ensures
-        extends(old(out)@, final(out)@, no_real(*root), pretty),
+        extends(old(out)@, final(out)@, no_real(*root) && !color, pretty),
 {
     let mut stack: Vec<Open> = Vec::new();
-    if let Some(o) = begin_value(out, root, pretty) {
+    if let Some(o) = begin_value(out, root, pretty, color) {
         stack.push(o);
     }
     loop
         invariant
-            extends(old(out)@, out@, no_real(*root), pretty),
+            extends(old(out)@, out@, no_real(*root) && !color, pretty),
             no_real(*root) ==> forall|k: int| 0 <= k < stack.len() ==> none_real(#[trigger] stack[k]),
         decreases steps_left(stack@),
     {
@@ -1746,7 +1883,7 @@ fn format_into(out: &mut Vec<u8>, root: &Variant, pretty: bool)
             assert(steps_left(here) + steps(*element) == steps_left(before));
             assert(no_real(*root) ==> none_real(before.last()));
         }
-        if let Some(o) = begin_value(out, element, pretty) {
+        if let Some(o) = begin_value(out, element, pretty, color) {
             stack.push(o);
             proof {
                 assert(stack@.drop_last() =~= here);
@@ -1770,8 +1907,10 @@ pub open spec fn line_breaks(flags: u32) -> int {
 }
 
 /// `sd_json_variant_format()`: the text of `v`. `flags` are the
-/// `FORMAT_*` above; the automatic ones, colors, sources and censoring are
-/// not there.
+/// `FORMAT_*` above, `FORMAT_COLOR` included; the automatic ones, sources
+/// and censoring are not there. With `FORMAT_COLOR` the output carries ANSI
+/// escapes, so the "one line without a control character" guarantee below
+/// holds only without it.
 // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_format partial
 // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_dump partial
 pub fn format(v: &Variant, flags: u32) -> (r: Result<Vec<u8>, i32>)
@@ -1779,7 +1918,8 @@ pub fn format(v: &Variant, flags: u32) -> (r: Result<Vec<u8>, i32>)
         match r {
             // One line without a control character, but for the line
             // breaks that may be asked for at the end.
-            Ok(t) => no_real(*v) && !has_flag(flags, FORMAT_PRETTY) && !has_flag(flags, FORMAT_SEQ) ==> {
+            Ok(t) => no_real(*v) && !has_flag(flags, FORMAT_PRETTY) && !has_flag(flags, FORMAT_SEQ)
+                && !has_flag(flags, FORMAT_COLOR) ==> {
                 let text = t.len() - line_breaks(flags);
                 &&& 0 <= text
                 &&& forall|k: int| 0 <= k < text ==> #[trigger] t[k] >= 0x20
@@ -1795,6 +1935,7 @@ pub fn format(v: &Variant, flags: u32) -> (r: Result<Vec<u8>, i32>)
     let sse = flags & FORMAT_SSE != 0;
     let seq = flags & FORMAT_SEQ != 0;
     let newline = flags & FORMAT_NEWLINE != 0;
+    let color = flags & FORMAT_COLOR != 0;
     let mut out: Vec<u8> = Vec::new();
     if sse {
         push_text(&mut out, [b'd', b'a', b't', b'a', b':', b' '].as_slice());
@@ -1803,7 +1944,7 @@ pub fn format(v: &Variant, flags: u32) -> (r: Result<Vec<u8>, i32>)
         // ASCII Record Separator
         out.push(0x1e);
     }
-    format_into(&mut out, v, pretty);
+    format_into(&mut out, v, pretty, color);
     if pretty || seq || sse || newline {
         out.push(b'\n');
     }

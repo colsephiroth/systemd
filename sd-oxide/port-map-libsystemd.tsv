@@ -4592,7 +4592,7 @@ src/libsystemd/sd-json/sd-json.c	inc_lines_columns	26	tested	sd_verified::json::
 src/libsystemd/sd-json/sd-json.c	json_cmp_strings	6	tested	sd_verified::json::Variant::sort	json_differential
 src/libsystemd/sd-json/sd-json.c	json_dashify	7	tested	sd_verified::json::json_dashify	json_differential
 src/libsystemd/sd-json/sd-json.c	json_format	157	partial	sd_verified::json::format_into
-src/libsystemd/sd-json/sd-json.c	json_format_string	38	partial	sd_verified::json::format_string
+src/libsystemd/sd-json/sd-json.c	json_format_string	38	tested	sd_verified::json::format_string	json_differential
 src/libsystemd/sd-json/sd-json.c	json_log_internal	57	not-started
 src/libsystemd/sd-json/sd-json.c	json_object_keys_unique	26	tested	sd_verified::json::Variant::new_object	json_differential
 src/libsystemd/sd-json/sd-json.c	json_parse_internal	315	partial	sd_verified::json::parse
@@ -4651,12 +4651,12 @@ src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_unsupported	3	tested	sd_verifi
 src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_variant	7	tested	sd_verified::json::run_dispatcher	json_differential
 src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_variant_noref	7	tested	sd_verified::json::run_dispatcher	json_differential
 src/libsystemd/sd-json/sd-json.c	sd_json_parse	8	partial	sd_verified::json::parse
-src/libsystemd/sd-json/sd-json.c	sd_json_parse_continue	8	not-started
+src/libsystemd/sd-json/sd-json.c	sd_json_parse_continue	8	tested	sd_verified::json::parse_continue	json_differential
 src/libsystemd/sd-json/sd-json.c	sd_json_parse_fd	29	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_parse_file	9	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_parse_file_at	20	not-started
+src/libsystemd/sd-json/sd-json.c	sd_json_parse_file	9	tested	libsystemd::json_io::parse_file	json_differential
+src/libsystemd/sd-json/sd-json.c	sd_json_parse_file_at	20	partial	libsystemd::json_io::parse_file
 src/libsystemd/sd-json/sd-json.c	sd_json_parse_with_source	17	partial	sd_verified::json::parse
-src/libsystemd/sd-json/sd-json.c	sd_json_parse_with_source_continue	15	not-started
+src/libsystemd/sd-json/sd-json.c	sd_json_parse_with_source_continue	15	tested	sd_verified::json::parse_continue	json_differential
 src/libsystemd/sd-json/sd-json.c	sd_json_variant_append_array	44	tested	sd_verified::json::Variant::append_array	json_differential
 src/libsystemd/sd-json/sd-json.c	sd_json_variant_append_array_nodup	6	tested	sd_verified::json::Variant::append_array_nodup	json_differential
 src/libsystemd/sd-json/sd-json.c	sd_json_variant_append_arrayb	11	tested	sd_verified::json::Variant::append_arrayb	json_differential

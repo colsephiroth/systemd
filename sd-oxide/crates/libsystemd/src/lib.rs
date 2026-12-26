@@ -15,6 +15,8 @@
 //! - [`paths`] holds the tables and the decisions of sd-path.
 //! - [`bus_message`] is the parser and reader of D-Bus messages, verified
 //!   and not exported to C yet.
+//! - [`json_io`] holds the file-reading entry points of sd-json; the parser,
+//!   formatter and value type are the verified `sd_verified::json`.
 //! - [`cabi`] is the edge to the C caller and [`sys`] the edge to the
 //!   kernel: the only two modules with `unsafe`. Their headers say what
 //!   is trusted.
@@ -42,6 +44,7 @@ pub mod bus_message;
 pub mod cabi;
 pub mod daemon;
 pub mod device;
+pub mod json_io;
 pub mod journal_send;
 pub mod login;
 pub mod paths;
