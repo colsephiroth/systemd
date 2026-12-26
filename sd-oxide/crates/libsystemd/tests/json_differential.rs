@@ -1567,7 +1567,7 @@ const DISPCODES: &[&str] = &[
     "cs", "s", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "dbl", "bool", "ibool", "tri", "var", "varn", "id128", "uid",
     "unsup", "none",
     // json-util.c dispatchers (L1.7, issue #313).
-    "sne", "lvl", "af", "ifi", "jid", "yn", "ba", "ub64", "uhex", "uhex32",
+    "sne", "lvl", "af", "ifi", "jid", "yn", "ba", "ub64", "uhex", "uhex32", "ina", "in6a", "inad",
 ];
 
 /// The `.type` codes the oracle knows (`inv` is `_SD_JSON_VARIANT_TYPE_INVALID`).
@@ -1617,6 +1617,9 @@ fn dispatcher_of(code: &str) -> Option<json::Dispatcher> {
         "ub64" => Unbase64Iovec,
         "uhex" => UnhexIovec,
         "uhex32" => UnhexIovec32,
+        "ina" => InAddr,
+        "in6a" => In6Addr,
+        "inad" => InAddrData,
         _ => return None,
     })
 }
@@ -1649,6 +1652,9 @@ fn fmt_slot(code: &str, slot: &json::Slot) -> String {
         ("var" | "varn", Slot::Var(o)) => o.as_ref().map_or_else(|| "-".to_owned(), fmt0),
         ("id128", Slot::Id128(id)) => id.iter().map(|b| format!("{b:02x}")).collect(),
         ("ba" | "ub64" | "uhex" | "uhex32", Slot::Iovec(b)) => format!("{}:{}", b.len(), rawhex(b)),
+        ("ina", Slot::In4(b)) => rawhex(b),
+        ("in6a", Slot::In6(b)) => rawhex(b),
+        ("inad", Slot::InData(family, b)) => format!("{family}:{}", rawhex(b)),
         // "none" / "unsup" (Slot::Unit), or an unreachable variant mismatch.
         _ => "-".to_owned(),
     }
@@ -1703,7 +1709,7 @@ fn quote(b: &[u8]) -> Vec<u8> {
 /// shapes feed the json-util string dispatchers: boolean words (`yn`), hex
 /// (`uhex`/`uhex32`) and Base64 (`ub64`).
 fn gen_dispatch_string_value(rng: &mut Rng) -> Vec<u8> {
-    match rng.below(16) {
+    match rng.below(20) {
         0 => quote(rng.pick::<[u8]>(BWORDS)),
         1 => b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
         2 => b"\"12345678-9abc-def0-1234-56789abcdef0\"".to_vec(),
@@ -1722,6 +1728,11 @@ fn gen_dispatch_string_value(rng: &mut Rng) -> Vec<u8> {
         12 => b"\"YWJjZA==\"".to_vec(),
         13 => b"\"!!!!\"".to_vec(),
         14 => b"\"\"".to_vec(),
+        // IP-address strings for in_addr / in6_addr / in_addr_data.
+        15 => b"\"1.2.3.4\"".to_vec(),
+        16 => b"\"::1\"".to_vec(),
+        17 => b"\"::ffff:1.2.3.4\"".to_vec(),
+        18 => b"\"2001:db8::1\"".to_vec(),
         _ => quote(rng.pick::<[u8]>(BWORDS)),
     }
 }
@@ -1988,6 +1999,76 @@ fn dispatch_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
     specs.push((obj(b"{\"a\":\"!!!!\"}"), 0, vec![f(b"a", "inv", "ub64", 0)]));
     specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "ub64", 0)]));
     specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "ub64", 0)]));
+
+    // in_addr (ina): IPv4 dotted-quad string, byte array, null; and the
+    // acceptance edges of glibc inet_pton for AF_INET.
+    specs.push((obj(b"{\"a\":\"1.2.3.4\"}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":\"0.0.0.0\"}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":\"255.255.255.255\"}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":\"01.2.3.4\"}"), 0, vec![f(b"a", "inv", "ina", 0)])); // leading zero
+    specs.push((obj(b"{\"a\":\"1.2.3.04\"}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":\"256.1.1.1\"}"), 0, vec![f(b"a", "inv", "ina", 0)])); // out of range
+    specs.push((obj(b"{\"a\":\"1.2.3\"}"), 0, vec![f(b"a", "inv", "ina", 0)])); // too few
+    specs.push((obj(b"{\"a\":\"1.2.3.4.5\"}"), 0, vec![f(b"a", "inv", "ina", 0)])); // too many
+    specs.push((obj(b"{\"a\":\"1.2.3.\"}"), 0, vec![f(b"a", "inv", "ina", 0)])); // trailing dot
+    specs.push((obj(b"{\"a\":\"1.2.3.4a\"}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":\"\"}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":\"::1\"}"), 0, vec![f(b"a", "inv", "ina", 0)])); // IPv6 is not IPv4
+    specs.push((obj(b"{\"a\":[1,2,3,4]}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":[0,0,0,0]}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":[1,2,3]}"), 0, vec![f(b"a", "inv", "ina", 0)])); // wrong size
+    specs.push((obj(b"{\"a\":[1,2,3,4,5]}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":[256,0,0,0]}"), 0, vec![f(b"a", "inv", "ina", 0)])); // byte out of range
+    specs.push((obj(b"{\"a\":[-1,0,0,0]}"), 0, vec![f(b"a", "inv", "ina", 0)])); // not unsigned
+    specs.push((obj(b"{\"a\":[\"x\",0,0,0]}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+    specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "ina", 0)])); // not array/string
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "ina", 0)]));
+
+    // in6_addr (in6a): IPv6 string forms (`::`, compression, embedded IPv4),
+    // byte array, null; and the inet_pton AF_INET6 acceptance edges.
+    specs.push((obj(b"{\"a\":\"::\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\"::1\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\"1::\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\"1:2:3:4:5:6:7:8\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\"2001:db8::1\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\"::ffff:1.2.3.4\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // embedded IPv4
+    specs.push((obj(b"{\"a\":\"::1.2.3.4\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\"1:2:3:4:5:6:7::\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\"1:2:3:4:5:6:7:8:9\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // too many
+    specs.push((obj(b"{\"a\":\"1:2:3:4:5:6:7\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // too few, no ::
+    specs.push((obj(b"{\"a\":\"1::2::3\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // two ::
+    specs.push((obj(b"{\"a\":\"12345::\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // 5 hex digits
+    specs.push((obj(b"{\"a\":\"1:2:3:4:5:6:7:8:\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // trailing colon
+    specs.push((obj(b"{\"a\":\"::g\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // bad digit
+    specs.push((obj(b"{\"a\":\":\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\":::\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":\"1.2.3.4\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // IPv4 is not IPv6
+    specs.push((obj(b"{\"a\":\"1:2:3:4:5:6:7:1.2.3.4\"}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // no room for v4
+    specs.push((obj(b"{\"a\":\"1:2:3:4:5:6:1.2.3.4\"}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":[1,2,3,4]}"), 0, vec![f(b"a", "inv", "in6a", 0)])); // wrong size
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+    specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "in6a", 0)]));
+
+    // in_addr_data (inad): auto family from string (IPv4 then IPv6), byte
+    // array sized by family, null (AF_UNSPEC); its array path checks
+    // integers (not just unsigneds) in range 0..=255.
+    specs.push((obj(b"{\"a\":\"1.2.3.4\"}"), 0, vec![f(b"a", "inv", "inad", 0)])); // -> AF_INET
+    specs.push((obj(b"{\"a\":\"::1\"}"), 0, vec![f(b"a", "inv", "inad", 0)])); // -> AF_INET6
+    specs.push((obj(b"{\"a\":\"::ffff:1.2.3.4\"}"), 0, vec![f(b"a", "inv", "inad", 0)]));
+    specs.push((obj(b"{\"a\":\"0.0.0.0\"}"), 0, vec![f(b"a", "inv", "inad", 0)]));
+    specs.push((obj(b"{\"a\":\"01.2.3.4\"}"), 0, vec![f(b"a", "inv", "inad", 0)])); // neither
+    specs.push((obj(b"{\"a\":\"nope\"}"), 0, vec![f(b"a", "inv", "inad", 0)]));
+    specs.push((obj(b"{\"a\":\"\"}"), 0, vec![f(b"a", "inv", "inad", 0)]));
+    specs.push((obj(b"{\"a\":[1,2,3,4]}"), 0, vec![f(b"a", "inv", "inad", 0)])); // -> AF_INET
+    specs.push((obj(b"{\"a\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]}"), 0, vec![f(b"a", "inv", "inad", 0)])); // -> AF_INET6
+    specs.push((obj(b"{\"a\":[1,2,3]}"), 0, vec![f(b"a", "inv", "inad", 0)])); // wrong size
+    specs.push((obj(b"{\"a\":[1,2,3,4,5]}"), 0, vec![f(b"a", "inv", "inad", 0)]));
+    specs.push((obj(b"{\"a\":[256,2,3,4]}"), 0, vec![f(b"a", "inv", "inad", 0)])); // out of range
+    specs.push((obj(b"{\"a\":[-1,2,3,4]}"), 0, vec![f(b"a", "inv", "inad", 0)])); // negative integer
+    specs.push((obj(b"{\"a\":[\"x\",2,3,4]}"), 0, vec![f(b"a", "inv", "inad", 0)])); // non-integer
+    specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "inad", 0)])); // not array/string
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "inad", 0)])); // -> AF_UNSPEC
 
     let mut commands = Vec::new();
     let mut ours = Vec::new();

@@ -4558,9 +4558,9 @@ src/libsystemd/sd-json/json-util.c	json_dispatch_filename	12	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_http_url	15	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_http_urls	13	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_ifindex	14	tested	sd_verified::json::disp_ifindex	json_differential
-src/libsystemd/sd-json/json-util.c	json_dispatch_in6_addr	26	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_in_addr	26	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_in_addr_data	44	not-started
+src/libsystemd/sd-json/json-util.c	json_dispatch_in6_addr	26	tested	sd_verified::json::disp_in6_addr	json_differential
+src/libsystemd/sd-json/json-util.c	json_dispatch_in_addr	26	tested	sd_verified::json::disp_in_addr	json_differential
+src/libsystemd/sd-json/json-util.c	json_dispatch_in_addr_data	44	tested	sd_verified::json::disp_in_addr_data	json_differential
 src/libsystemd/sd-json/json-util.c	json_dispatch_job_id	16	tested	sd_verified::json::disp_job_id	json_differential
 src/libsystemd/sd-json/json-util.c	json_dispatch_log_level	18	tested	sd_verified::json::disp_log_level	json_differential
 src/libsystemd/sd-json/json-util.c	json_dispatch_path	12	not-started

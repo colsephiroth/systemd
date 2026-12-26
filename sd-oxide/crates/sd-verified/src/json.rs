@@ -4842,6 +4842,12 @@ pub enum Dispatcher {
     UnhexIovec,
     /// `json_dispatch_unhex_iovec32()`.
     UnhexIovec32,
+    /// `json_dispatch_in_addr()`.
+    InAddr,
+    /// `json_dispatch_in6_addr()`.
+    In6Addr,
+    /// `json_dispatch_in_addr_data()`.
+    InAddrData,
 }
 
 /// One field of a dispatch table (`sd_json_dispatch_field`): the key name
@@ -4886,6 +4892,13 @@ pub enum Slot {
     /// models both a null-mapped `iovec_done()` (base `NULL`, len 0) and an
     /// empty result, which print alike.
     Iovec(Vec<u8>),
+    /// `json_dispatch_in_addr()`: the four bytes of an IPv4 address.
+    In4([u8; 4]),
+    /// `json_dispatch_in6_addr()`: the sixteen bytes of an IPv6 address.
+    In6([u8; 16]),
+    /// `json_dispatch_in_addr_data()`: the address family and the sixteen
+    /// bytes of the `union in_addr_union` (the high bytes zero for IPv4).
+    InData(i32, [u8; 16]),
     /// a field with no callback, or `unsupported`: nothing observable.
     Unit,
 }
@@ -5352,6 +5365,377 @@ fn disp_unbase64_iovec(value: &Variant, _flags: u32) -> (r: Result<Slot, i32>)
     }
 }
 
+/// The value of a hexadecimal digit of either case, or `None`
+/// (glibc's `hex_digit_value()`, used by `inet_pton6()`).
+fn hex_digit_value(c: u8) -> (r: Option<u8>)
+    ensures
+        r matches Some(v) ==> v <= 15,
+{
+    if b'0' <= c && c <= b'9' {
+        Some(c - b'0')
+    } else if b'a' <= c && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else if b'A' <= c && c <= b'F' {
+        Some(c - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+/// glibc's `inet_pton4()` over `s[start..]`: the IPv4 dotted-quad form that
+/// `inet_pton(AF_INET, …)` (so `in_addr_from_string(AF_INET, …)`) accepts —
+/// exactly four decimal octets `0..=255`, each without a leading zero, and
+/// nothing else. `None` for every other string. The four address bytes are
+/// returned in network order. `start` lets `inet_pton6()` re-scan the final
+/// token for an embedded IPv4 address without a sub-slice.
+fn inet_pton4_from(s: &[u8], start: usize) -> (r: Option<[u8; 4]>)
+    requires
+        start <= s.len(),
+{
+    let n = s.len();
+    let mut tmp: [u8; 4] = [0u8; 4];
+    let mut saw_digit = false;
+    let mut octets: usize = 0;
+    let mut tp: usize = 0;
+    let mut i = start;
+    while i < n
+        invariant
+            i <= n,
+            n == s.len(),
+            octets <= 4,
+            tp <= 3,
+            saw_digit ==> (octets >= 1 && tp == octets - 1),
+            !saw_digit ==> (octets <= 3 && tp == octets),
+        decreases n - i,
+    {
+        let ch = s[i];
+        i = i + 1;
+        if b'0' <= ch && ch <= b'9' {
+            let d = (ch - b'0') as u32;
+            if saw_digit && tmp[tp] == 0 {
+                return None;
+            }
+            let newv = tmp[tp] as u32 * 10 + d;
+            if newv > 255 {
+                return None;
+            }
+            tmp[tp] = newv as u8;
+            if !saw_digit {
+                octets = octets + 1;
+                if octets > 4 {
+                    return None;
+                }
+                saw_digit = true;
+            }
+        } else if ch == b'.' && saw_digit {
+            if octets == 4 {
+                return None;
+            }
+            tp = tp + 1;
+            saw_digit = false;
+        } else {
+            return None;
+        }
+    }
+    if octets < 4 {
+        return None;
+    }
+    Some(tmp)
+}
+
+/// glibc's `inet_pton6()`: the IPv6 string form that `inet_pton(AF_INET6, …)`
+/// (so `in_addr_from_string(AF_INET6, …)`) accepts — hex groups separated by
+/// colons, at most one `::` run of zero groups, and an optional embedded
+/// IPv4 dotted-quad in the final two groups (`::ffff:1.2.3.4`). `None` for
+/// every other string. The sixteen address bytes are returned in network
+/// order.
+fn inet_pton6(s: &[u8]) -> (r: Option<[u8; 16]>) {
+    let n = s.len();
+    if n == 0 {
+        return None;
+    }
+    let mut i: usize = 0;
+    // A leading ":" is only valid as the start of "::".
+    if s[0] == b':' {
+        i = 1;
+        if i >= n || s[i] != b':' {
+            return None;
+        }
+    }
+    let mut tmp: [u8; 16] = [0u8; 16];
+    let mut tp: usize = 0;
+    let mut colonp: Option<usize> = None;
+    let mut curtok: usize = i;
+    let mut xdigits_seen: usize = 0;
+    let mut val: u32 = 0;
+    let mut done = false;
+    while i < n && !done
+        invariant
+            i <= n,
+            n == s.len(),
+            tp <= 16,
+            curtok <= n,
+            xdigits_seen <= 4,
+            xdigits_seen == 0 ==> val == 0,
+            xdigits_seen == 1 ==> val <= 15,
+            xdigits_seen == 2 ==> val <= 255,
+            xdigits_seen == 3 ==> val <= 4095,
+            xdigits_seen == 4 ==> val <= 65535,
+            colonp matches Some(cp) ==> cp <= tp,
+        decreases n - i,
+    {
+        let ch = s[i];
+        i = i + 1;
+        match hex_digit_value(ch) {
+            Some(d) => {
+                if xdigits_seen == 4 {
+                    return None;
+                }
+                val = val * 16 + d as u32;
+                xdigits_seen = xdigits_seen + 1;
+            }
+            None => {
+                if ch == b':' {
+                    curtok = i;
+                    if xdigits_seen == 0 {
+                        match colonp {
+                            Some(_) => return None,
+                            None => {
+                                colonp = Some(tp);
+                            }
+                        }
+                    } else {
+                        if i >= n {
+                            return None;
+                        }
+                        if tp + 2 > 16 {
+                            return None;
+                        }
+                        tmp[tp] = (val / 256) as u8;
+                        tmp[tp + 1] = (val % 256) as u8;
+                        tp = tp + 2;
+                        xdigits_seen = 0;
+                        val = 0;
+                    }
+                } else if ch == b'.' && tp + 4 <= 16 {
+                    match inet_pton4_from(s, curtok) {
+                        Some(b4) => {
+                            tmp[tp] = b4[0];
+                            tmp[tp + 1] = b4[1];
+                            tmp[tp + 2] = b4[2];
+                            tmp[tp + 3] = b4[3];
+                            tp = tp + 4;
+                            xdigits_seen = 0;
+                            val = 0;
+                            done = true;
+                        }
+                        None => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    // Flush a trailing group (the embedded-IPv4 branch already set it to 0).
+    if xdigits_seen > 0 {
+        if tp + 2 > 16 {
+            return None;
+        }
+        tmp[tp] = (val / 256) as u8;
+        tmp[tp + 1] = (val % 256) as u8;
+        tp = tp + 2;
+    }
+    match colonp {
+        Some(cp) => {
+            // "::" must stand for at least one zero group.
+            if tp >= 16 {
+                return None;
+            }
+            // Move the bytes written after "::" to the end, zeros between.
+            let nn = tp - cp;
+            let mut out: [u8; 16] = [0u8; 16];
+            let mut k: usize = 0;
+            while k < cp
+                invariant
+                    cp <= tp,
+                    tp < 16,
+                decreases cp - k,
+            {
+                out[k] = tmp[k];
+                k = k + 1;
+            }
+            let mut j: usize = 0;
+            while j < nn
+                invariant
+                    nn == tp - cp,
+                    cp <= tp,
+                    tp < 16,
+                    j <= nn,
+                decreases nn - j,
+            {
+                out[16 - nn + j] = tmp[cp + j];
+                j = j + 1;
+            }
+            Some(out)
+        }
+        None => {
+            if tp != 16 {
+                return None;
+            }
+            Some(tmp)
+        }
+    }
+}
+
+/// `json_dispatch_in_addr()`: null is the all-zero address; a string is an
+/// IPv4 dotted-quad (`in_addr_from_string(AF_INET, …)`, else `EINVAL`);
+/// otherwise a 4-byte array (`json_dispatch_byte_array_iovec()` then a
+/// length check), else `EINVAL`.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_in_addr tested=json_differential
+fn disp_in_addr(value: &Variant, flags: u32) -> (r: Result<Slot, i32>)
+    ensures
+        r matches Err(e) ==> e == EINVAL,
+{
+    if value.is_null() {
+        return Ok(Slot::In4([0u8; 4]));
+    }
+    if value.is_string() {
+        match value.string() {
+            Some(s) => match inet_pton4_from(s, 0) {
+                Some(b) => Ok(Slot::In4(b)),
+                None => Err(EINVAL),
+            },
+            None => Err(EINVAL),
+        }
+    } else {
+        match disp_byte_array_iovec(value, flags) {
+            Ok(Slot::Iovec(buf)) =>
+                if buf.len() == 4 {
+                    Ok(Slot::In4([buf[0], buf[1], buf[2], buf[3]]))
+                } else {
+                    Err(EINVAL)
+                },
+            Ok(_) => Err(EINVAL),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `json_dispatch_in6_addr()`: like [`disp_in_addr`], but an IPv6 string
+/// (`in_addr_from_string(AF_INET6, …)`) or a 16-byte array.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_in6_addr tested=json_differential
+fn disp_in6_addr(value: &Variant, flags: u32) -> (r: Result<Slot, i32>)
+    ensures
+        r matches Err(e) ==> e == EINVAL,
+{
+    if value.is_null() {
+        return Ok(Slot::In6([0u8; 16]));
+    }
+    if value.is_string() {
+        match value.string() {
+            Some(s) => match inet_pton6(s) {
+                Some(b) => Ok(Slot::In6(b)),
+                None => Err(EINVAL),
+            },
+            None => Err(EINVAL),
+        }
+    } else {
+        match disp_byte_array_iovec(value, flags) {
+            Ok(Slot::Iovec(buf)) =>
+                if buf.len() == 16 {
+                    let mut a: [u8; 16] = [0u8; 16];
+                    let mut k: usize = 0;
+                    while k < 16
+                        invariant
+                            k <= 16,
+                            buf.len() == 16,
+                        decreases 16 - k,
+                    {
+                        a[k] = buf[k];
+                        k = k + 1;
+                    }
+                    Ok(Slot::In6(a))
+                } else {
+                    Err(EINVAL)
+                },
+            Ok(_) => Err(EINVAL),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// `json_dispatch_in_addr_data()`: null is `AF_UNSPEC` with the all-zero
+/// address; a string is parsed with `in_addr_from_string_auto()` (IPv4
+/// first, then IPv6), setting the family; otherwise an array of 4 or 16
+/// integer bytes (`0..=255`) fixes the family by its length. Any other
+/// shape, or an out-of-range or non-integer element, is `EINVAL`. The
+/// address is kept as sixteen bytes (the C `union in_addr_union`), the high
+/// bytes left zero for an IPv4 result.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_in_addr_data tested=json_differential
+fn disp_in_addr_data(value: &Variant, _flags: u32) -> (r: Result<Slot, i32>)
+    ensures
+        r matches Err(e) ==> e == EINVAL,
+{
+    if value.is_null() {
+        return Ok(Slot::InData(AF_UNSPEC, [0u8; 16]));
+    }
+    if value.is_string() {
+        match value.string() {
+            None => Err(EINVAL),
+            Some(s) => match inet_pton4_from(s, 0) {
+                Some(b) => {
+                    let mut a: [u8; 16] = [0u8; 16];
+                    a[0] = b[0];
+                    a[1] = b[1];
+                    a[2] = b[2];
+                    a[3] = b[3];
+                    Ok(Slot::InData(AF_INET, a))
+                }
+                None => match inet_pton6(s) {
+                    Some(b) => Ok(Slot::InData(AF_INET6, b)),
+                    None => Err(EINVAL),
+                },
+            },
+        }
+    } else {
+        match value {
+            Variant::Array(e) => {
+                let nel = e.len();
+                let size: usize = if nel == 4 {
+                    4
+                } else if nel == 16 {
+                    16
+                } else {
+                    return Err(EINVAL);
+                };
+                let family = if size == 4 { AF_INET } else { AF_INET6 };
+                let mut a: [u8; 16] = [0u8; 16];
+                let mut k: usize = 0;
+                while k < size
+                    invariant
+                        k <= size,
+                        size <= 16,
+                        size == e.len(),
+                    decreases size - k,
+                {
+                    if !e[k].is_integer() {
+                        return Err(EINVAL);
+                    }
+                    let b = e[k].integer();
+                    if b < 0 || b > 0xff {
+                        return Err(EINVAL);
+                    }
+                    a[k] = b as u8;
+                    k = k + 1;
+                }
+                Ok(Slot::InData(family, a))
+            }
+            _ => Err(EINVAL),
+        }
+    }
+}
+
 /// Run one dispatcher over a value, as its C callback would, returning the
 /// C `int` outcome and the slot it writes. The simple dispatchers are
 /// handled inline here.
@@ -5470,6 +5854,9 @@ fn run_dispatcher(d: Dispatcher, value: &Variant, flags: u32) -> (r: DispResult)
         Dispatcher::Unbase64Iovec => done_or_fail(disp_unbase64_iovec(value, flags)),
         Dispatcher::UnhexIovec => done_or_fail(disp_unhex_iovec(value, flags)),
         Dispatcher::UnhexIovec32 => done_or_fail(disp_unhex_iovec32(value, flags)),
+        Dispatcher::InAddr => done_or_fail(disp_in_addr(value, flags)),
+        Dispatcher::In6Addr => done_or_fail(disp_in6_addr(value, flags)),
+        Dispatcher::InAddrData => done_or_fail(disp_in_addr_data(value, flags)),
     }
 }
 
@@ -5504,6 +5891,9 @@ fn init_slot(d: Option<Dispatcher>) -> (r: Slot) {
         Some(Dispatcher::ByteArrayIovec) => Slot::Iovec(Vec::new()),
         Some(Dispatcher::Unbase64Iovec) => Slot::Iovec(Vec::new()),
         Some(Dispatcher::UnhexIovec) => Slot::Iovec(Vec::new()),
+        Some(Dispatcher::InAddr) => Slot::In4([0u8; 4]),
+        Some(Dispatcher::In6Addr) => Slot::In6([0u8; 16]),
+        Some(Dispatcher::InAddrData) => Slot::InData(AF_UNSPEC, [0u8; 16]),
         Some(Dispatcher::UnhexIovec32) => Slot::Iovec(Vec::new()),
         None => Slot::Unit,
     }
