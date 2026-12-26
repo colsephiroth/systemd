@@ -3477,6 +3477,435 @@ impl Variant {
     }
 }
 
+/// Whether any byte string in `l` equals `key`, matching `strv_contains()`
+/// over C strings (none of which hold a NUL, as the keys of a valid object
+/// and the names to remove never do).
+fn strv_contains(l: &[Vec<u8>], key: &[u8]) -> (r: bool) {
+    let mut i = 0;
+    while i < l.len()
+        invariant
+            i <= l.len(),
+        decreases l.len() - i,
+    {
+        if bytes_eq(l[i].as_slice(), key) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The tail of [`Variant::set_field`]: a new object made of the kept pairs
+/// `keep` with `field` and `value` appended as the last pair. `field` is
+/// turned into a string (which may fail, as `sd_json_variant_new_string()`
+/// does), and [`Variant::new_object`] rebuilds the object, so the result is
+/// an object whenever the keys are unique, which they are once the old
+/// `field` pair is gone.
+fn set_field_finish(keep: Vec<Variant>, field: &[u8], value: Variant) -> (r: Result<(i32, Variant), i32>)
+    ensures
+        match r {
+            Ok((code, v)) => code == 1 && v is Object,
+            Err(_) => true,
+        },
+{
+    let mut arr = keep;
+    let fv = match Variant::new_string(to_vec(field)) {
+        Ok(fv) => fv,
+        Err(e) => return Err(e),
+    };
+    arr.push(fv);
+    arr.push(value);
+    match Variant::new_object(arr) {
+        Ok(v) => Ok((1, v)),
+        Err(e) => Err(e),
+    }
+}
+
+impl Variant {
+    /// `sd_json_variant_set_field()`: a new object like this one but with
+    /// `field` set to `value`. A blank object (null or empty) becomes the
+    /// single pair; an existing `field` is dropped from its place and the
+    /// new pair appended at the end (upstream's order); a value that is not
+    /// an object gives `EINVAL`, as does a non-string key. The upstream
+    /// return of 1 is handed back with the new value. `value` is given
+    /// already built, since the owned model holds whole values.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_field tested=json_differential
+    pub fn set_field(self, field: &[u8], value: Variant) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        if self.is_null() {
+            return set_field_finish(Vec::new(), field, value);
+        }
+        match self {
+            Variant::Object(e) => {
+                if e.len() == 0 {
+                    return set_field_finish(Vec::new(), field, value);
+                }
+                let mut keep: Vec<Variant> = Vec::new();
+                let pairs = e.len() / 2;
+                let mut p = 0;
+                while p < pairs
+                    invariant
+                        p <= pairs,
+                        pairs == e.len() / 2,
+                    decreases pairs - p,
+                {
+                    assert(2 * p + 1 < e.len());
+                    let is_str = matches!(&e[2 * p], Variant::String(_));
+                    if !is_str {
+                        return Err(EINVAL);
+                    }
+                    let km = as_key(&e[2 * p]);
+                    if !bytes_eq(km, field) {
+                        keep.push(e[2 * p].clone());
+                        keep.push(e[2 * p + 1].clone());
+                    }
+                    p += 1;
+                }
+                set_field_finish(keep, field, value)
+            },
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// `sd_json_variant_set_field_string()`: [`set_field`](Self::set_field)
+    /// with `value` the string `s`, which must be valid UTF-8 as
+    /// `sd_json_variant_new_string()` requires.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_field_string tested=json_differential
+    pub fn set_field_string(self, field: &[u8], s: &[u8]) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        let m = match Variant::new_string(to_vec(s)) {
+            Ok(m) => m,
+            Err(e) => return Err(e),
+        };
+        self.set_field(field, m)
+    }
+
+    /// `sd_json_variant_set_field_integer()`.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_field_integer tested=json_differential
+    pub fn set_field_integer(self, field: &[u8], value: i64) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        self.set_field(field, Variant::new_integer(value))
+    }
+
+    /// `sd_json_variant_set_field_unsigned()`.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_field_unsigned tested=json_differential
+    pub fn set_field_unsigned(self, field: &[u8], value: u64) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        self.set_field(field, Variant::new_unsigned(value))
+    }
+
+    /// `sd_json_variant_set_field_boolean()`.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_field_boolean tested=json_differential
+    pub fn set_field_boolean(self, field: &[u8], b: bool) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        self.set_field(field, Variant::new_boolean(b))
+    }
+
+    /// `sd_json_variant_set_field_strv()`: [`set_field`](Self::set_field)
+    /// with `value` an array of the strings `l`, each valid UTF-8.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_field_strv tested=json_differential
+    pub fn set_field_strv(self, field: &[u8], l: &[Vec<u8>]) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        let m = match Variant::new_array_strv(l) {
+            Ok(m) => m,
+            Err(e) => return Err(e),
+        };
+        self.set_field(field, m)
+    }
+
+    /// `sd_json_variant_set_field_id128()`: the field set to the ID as 32
+    /// hex digits (`sd_json_variant_new_id128()` builds the same string that
+    /// `SD_ID128_TO_STRING` does for the C wrapper).
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_field_id128 tested=json_differential
+    pub fn set_field_id128(self, field: &[u8], id: &[u8; 16]) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        self.set_field(field, Variant::new_id128(id))
+    }
+
+    /// `sd_json_variant_set_field_uuid()`: the field set to the ID as a
+    /// 36-character UUID string.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_field_uuid tested=json_differential
+    pub fn set_field_uuid(self, field: &[u8], id: &[u8; 16]) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        self.set_field(field, Variant::new_uuid(id))
+    }
+
+    /// `sd_json_variant_set_fieldb()`: the builder form. The owned model is
+    /// given the built `value` directly (the C vararg builder,
+    /// `sd_json_buildv()`, is a separate layer; the oracle builds the value
+    /// with `SD_JSON_BUILD_VARIANT`), so this is [`set_field`](Self::set_field).
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_set_fieldb tested=json_differential
+    pub fn set_fieldb(self, field: &[u8], value: Variant) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 1 && v is Object,
+                Err(_) => true,
+            },
+    {
+        self.set_field(field, value)
+    }
+
+    /// `sd_json_variant_merge_object()`: a new object with the pairs of `m`
+    /// merged into this one, `m` winning on a shared key. A blank object on
+    /// either side is handled as upstream does: an empty `m` leaves this
+    /// value unchanged (status 0); an empty `this` yields `m` (status 1).
+    /// A non-object that is not blank gives `EINVAL`. The pairs of this
+    /// value whose key also appears in `m` are dropped, the rest kept in
+    /// order, then all of `m`'s pairs appended.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_merge_object tested=json_differential
+    pub fn merge_object(self, m: Variant) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, _)) => code == 0 || code == 1,
+                Err(_) => true,
+            },
+    {
+        let v_blank = self.is_blank_object();
+        let m_blank = m.is_blank_object();
+        if !v_blank && !self.is_object() {
+            return Err(EINVAL);
+        }
+        if !m_blank && !m.is_object() {
+            return Err(EINVAL);
+        }
+        if m_blank {
+            return Ok((0, self));
+        }
+        if v_blank {
+            return Ok((1, m));
+        }
+        let ev = match self {
+            Variant::Object(e) => e,
+            _ => return Err(EINVAL),
+        };
+        let em = match m {
+            Variant::Object(e) => e,
+            _ => return Err(EINVAL),
+        };
+        let mut out: Vec<Variant> = Vec::new();
+        let pairs = ev.len() / 2;
+        let mut i = 0;
+        while i < pairs
+            invariant
+                i <= pairs,
+                pairs == ev.len() / 2,
+            decreases pairs - i,
+        {
+            assert(2 * i + 1 < ev.len());
+            let is_str = matches!(&ev[2 * i], Variant::String(_));
+            if !is_str {
+                return Err(EINVAL);
+            }
+            let key = as_key(&ev[2 * i]);
+            if find_key(&em, key).is_none() {
+                out.push(ev[2 * i].clone());
+                out.push(ev[2 * i + 1].clone());
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < em.len()
+            invariant
+                j <= em.len(),
+            decreases em.len() - j,
+        {
+            out.push(em[j].clone());
+            j += 1;
+        }
+        match Variant::new_object(out) {
+            Ok(v) => Ok((1, v)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `sd_json_variant_merge_objectb()`: the builder form of
+    /// [`merge_object`](Self::merge_object), given the built object directly.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_merge_objectb tested=json_differential
+    pub fn merge_objectb(self, m: Variant) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, _)) => code == 0 || code == 1,
+                Err(_) => true,
+            },
+    {
+        self.merge_object(m)
+    }
+
+    /// `sd_json_variant_append_array()`: a new array with `element` added at
+    /// the end. A null or empty array becomes the single-element array; an
+    /// existing array keeps its elements; a value that is neither null nor
+    /// an array gives `EINVAL`; an `element` nested `DEPTH_MAX` deep gives
+    /// `ELNRNG`. The upstream status is 0.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_append_array tested=json_differential
+    pub fn append_array(self, element: Variant) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 0 && v is Array,
+                Err(e) => e == EINVAL || e == ELNRNG,
+            },
+    {
+        let blank = self.is_null() || (self.is_array() && self.elements() == 0);
+        if !blank && !self.is_array() {
+            return Err(EINVAL);
+        }
+        // A blank value contributes no elements; an array its own, copied.
+        let mut out: Vec<Variant> = Vec::new();
+        if !blank {
+            let ev = match self {
+                Variant::Array(e) => e,
+                _ => return Err(EINVAL),
+            };
+            let mut i = 0;
+            while i < ev.len()
+                invariant
+                    i <= ev.len(),
+                decreases ev.len() - i,
+            {
+                out.push(ev[i].clone());
+                i += 1;
+            }
+        }
+        out.push(element);
+        match Variant::new_array(out) {
+            Ok(v) => Ok((0, v)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `sd_json_variant_append_array_nodup()`: like
+    /// [`append_array`](Self::append_array), but if an element equal to
+    /// `element` is already in the array this value is returned unchanged
+    /// (status 0, as `sd_json_variant_find()` short-circuits).
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_append_array_nodup tested=json_differential
+    pub fn append_array_nodup(self, element: Variant) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, _)) => code == 0,
+                Err(e) => e == EINVAL || e == ELNRNG,
+            },
+    {
+        if self.find(&element).is_some() {
+            return Ok((0, self));
+        }
+        self.append_array(element)
+    }
+
+    /// `sd_json_variant_append_arrayb()`: the builder form of
+    /// [`append_array`](Self::append_array), given the built element.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_append_arrayb tested=json_differential
+    pub fn append_arrayb(self, element: Variant) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => code == 0 && v is Array,
+                Err(e) => e == EINVAL || e == ELNRNG,
+            },
+    {
+        self.append_array(element)
+    }
+
+    /// `sd_json_variant_filter()`: a new object with every pair whose key is
+    /// in `to_remove` dropped. A blank object, a `to_remove` with nothing
+    /// in it, or no key matching leaves the value unchanged with status 0;
+    /// a non-object gives `EINVAL`; otherwise the status is the number of
+    /// pairs removed. A non-string key gives `EINVAL`, as upstream's
+    /// `has_type` check does.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_filter tested=json_differential
+    pub fn filter(self, to_remove: &[Vec<u8>]) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok(_) => true,
+                Err(e) => e == EINVAL || e == ENOTUNIQ,
+            },
+    {
+        if self.is_blank_object() {
+            return Ok((0, self));
+        }
+        if !self.is_object() {
+            return Err(EINVAL);
+        }
+        if to_remove.len() == 0 {
+            return Ok((0, self));
+        }
+        let ev = match self {
+            Variant::Object(e) => e,
+            _ => return Err(EINVAL),
+        };
+        let mut kept: Vec<Variant> = Vec::new();
+        let mut removed: usize = 0;
+        let pairs = ev.len() / 2;
+        let mut i = 0;
+        while i < pairs
+            invariant
+                i <= pairs,
+                pairs == ev.len() / 2,
+                removed <= i,
+            decreases pairs - i,
+        {
+            assert(2 * i + 1 < ev.len());
+            let is_str = matches!(&ev[2 * i], Variant::String(_));
+            if !is_str {
+                return Err(EINVAL);
+            }
+            let key = as_key(&ev[2 * i]);
+            if strv_contains(to_remove, key) {
+                removed = removed + 1;
+            } else {
+                kept.push(ev[2 * i].clone());
+                kept.push(ev[2 * i + 1].clone());
+            }
+            i += 1;
+        }
+        if removed == 0 {
+            return Ok((0, Variant::Object(ev)));
+        }
+        let n: i32 = removed as i32;
+        match Variant::new_object(kept) {
+            Ok(v) => Ok((n, v)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 
 } // verus!
 

@@ -857,6 +857,283 @@ fn matches_upstream_on_tree_ops() {
     oracle.compare("json tree ops", &commands, &ours);
 }
 
+// --- The variant-changing operations (issue #309, L1.3): set_field and its
+// typed and builder forms, merge_object(b), append_array(_nodup/b) and
+// filter. Each makes a new variant. Inputs are real-free (see tree ops) so
+// stored reals never decide a comparison. `tools/oracle/json-oracle.c` runs
+// the same calls through v263 and formats the result; every byte must match.
+
+/// An object with distinct keys drawn from `PKEYS`, so a field set or
+/// removed by one of those keys often hits an existing pair.
+fn gen_object(rng: &mut Rng, depth: usize, out: &mut Vec<u8>) {
+    out.push(b'{');
+    let mut used: Vec<&str> = Vec::new();
+    let n = rng.below(5);
+    for _ in 0..n {
+        let k = rng.pick(PKEYS);
+        if used.contains(&k) {
+            continue;
+        }
+        if !used.is_empty() {
+            out.push(b',');
+        }
+        used.push(k);
+        out.push(b'"');
+        out.extend_from_slice(k.as_bytes());
+        out.push(b'"');
+        out.push(b':');
+        gen_plain(rng, depth.saturating_sub(1), out);
+    }
+    out.push(b'}');
+}
+
+/// An array of a few plain values.
+fn gen_array(rng: &mut Rng, depth: usize, out: &mut Vec<u8>) {
+    out.push(b'[');
+    let n = rng.below(4);
+    for i in 0..n {
+        if i > 0 {
+            out.push(b',');
+        }
+        gen_plain(rng, depth.saturating_sub(1), out);
+    }
+    out.push(b']');
+}
+
+/// A text biased towards objects (and the blank forms), with scalars and
+/// arrays mixed in to exercise the `EINVAL` branch of the object operations.
+fn gen_objectish(rng: &mut Rng) -> Vec<u8> {
+    let mut t = Vec::new();
+    match rng.below(10) {
+        0 => t.extend_from_slice(b"null"),
+        1 => t.extend_from_slice(b"{}"),
+        2 | 3 => gen_plain(rng, 2, &mut t),
+        _ => gen_object(rng, 2, &mut t),
+    }
+    t
+}
+
+/// A text biased towards arrays and the blank forms, with other values mixed
+/// in for the `EINVAL` branch of `append_array`.
+fn gen_arrayish(rng: &mut Rng) -> Vec<u8> {
+    let mut t = Vec::new();
+    match rng.below(10) {
+        0 => t.extend_from_slice(b"null"),
+        1 => t.extend_from_slice(b"[]"),
+        2 | 3 => gen_plain(rng, 2, &mut t),
+        _ => gen_array(rng, 2, &mut t),
+    }
+    t
+}
+
+/// A field name: usually one of `PKEYS`, now and then a NUL-free byte string
+/// that is not valid UTF-8, so `set_field` reports `EUCLEAN` for the key.
+fn gen_field(rng: &mut Rng) -> Vec<u8> {
+    if rng.chance(12) {
+        rng.pick::<[u8]>(&[b"\xff", b"\xc3", b"\xed\xa0\x80", b"\x80", b"\xf0\x9f"]).to_vec()
+    } else {
+        rng.pick(PKEYS).as_bytes().to_vec()
+    }
+}
+
+/// The oracle's line for a variant operation: `<cmd> r=<status> <fmt0>` on
+/// success, `<cmd> r=-<errno>` on error, matching `print_op_result()`.
+fn op_line(cmd: &str, r: Result<(i32, Variant), i32>) -> String {
+    match r {
+        Ok((code, v)) => format!("{cmd} r={code} {}", fmt0(&v)),
+        Err(e) => format!("{cmd} r=-{e}"),
+    }
+}
+
+/// The commands and our lines for the variant-changing operations.
+fn ops_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+    let parse = |t: &[u8]| json::parse(t, 0).result.expect("plain text parses");
+
+    // set_field and set_fieldb: a parsed value under a (sometimes invalid)
+    // field. Both forms take the value already built.
+    for _ in 0..6000 {
+        let v = gen_objectish(rng);
+        let field = gen_field(rng);
+        let mut value = Vec::new();
+        gen_plain(rng, 2, &mut value);
+        let cmd = if rng.chance(2) { "set_field" } else { "set_fieldb" };
+        commands.push(format!("{cmd} {} {} {}", hex(&v), hex(&field), hex(&value)));
+        let built = parse(&value);
+        let r = if cmd == "set_field" {
+            parse(&v).set_field(&field, built)
+        } else {
+            parse(&v).set_fieldb(&field, built)
+        };
+        ours.push(op_line(cmd, r));
+    }
+
+    // The typed set_field_* forms.
+    let strv_pieces: &[&[u8]] = &[b"a", b"", b"hi", b"\xc3\xa9", b"\xff", b"x/y", b"ab"];
+    for _ in 0..4000 {
+        let v = gen_objectish(rng);
+        let field = gen_field(rng);
+        let vv = parse(&v);
+        match rng.below(8) {
+            0 => {
+                let s: Vec<u8> = rng.pick::<[u8]>(&[b"hello", b"", b"\xc3\xa9", b"\xff", b"x", b"a b"]).to_vec();
+                commands.push(format!("set_field_string {} {} {}", hex(&v), hex(&field), hex(&s)));
+                ours.push(op_line("set_field_string", vv.set_field_string(&field, &s)));
+            }
+            1 => {
+                let i = *rng.pick::<i64>(&[&0, &1, &-1, &42, &i64::MAX, &i64::MIN, &-7]);
+                commands.push(format!("set_field_int {} {} {i}", hex(&v), hex(&field)));
+                ours.push(op_line("set_field_int", vv.set_field_integer(&field, i)));
+            }
+            2 => {
+                let u = *rng.pick::<u64>(&[&0, &1, &42, &u64::MAX, &9223372036854775808]);
+                commands.push(format!("set_field_uint {} {} {u}", hex(&v), hex(&field)));
+                ours.push(op_line("set_field_uint", vv.set_field_unsigned(&field, u)));
+            }
+            3 => {
+                let b = rng.chance(2);
+                commands.push(format!("set_field_bool {} {} {}", hex(&v), hex(&field), u8::from(b)));
+                ours.push(op_line("set_field_bool", vv.set_field_boolean(&field, b)));
+            }
+            4 => {
+                let id: [u8; 16] = rng.bytes();
+                commands.push(format!("set_field_id128 {} {} {}", hex(&v), hex(&field), hex(&id)));
+                ours.push(op_line("set_field_id128", vv.set_field_id128(&field, &id)));
+            }
+            5 => {
+                let id: [u8; 16] = rng.bytes();
+                commands.push(format!("set_field_uuid {} {} {}", hex(&v), hex(&field), hex(&id)));
+                ours.push(op_line("set_field_uuid", vv.set_field_uuid(&field, &id)));
+            }
+            _ => {
+                let count = rng.below(4);
+                let list: Vec<Vec<u8>> = (0..count).map(|_| rng.pick(strv_pieces).to_vec()).collect();
+                let mut command = format!("set_field_strv {} {} {count}", hex(&v), hex(&field));
+                for s in &list {
+                    command.push(' ');
+                    command.push_str(&hex(s));
+                }
+                commands.push(command);
+                ours.push(op_line("set_field_strv", vv.set_field_strv(&field, &list)));
+            }
+        }
+    }
+
+    // merge_object and merge_objectb: two values, the right winning.
+    for _ in 0..5000 {
+        let v = gen_objectish(rng);
+        let m = gen_objectish(rng);
+        let cmd = if rng.chance(2) { "merge" } else { "mergeb" };
+        commands.push(format!("{cmd} {} {}", hex(&v), hex(&m)));
+        let built = parse(&m);
+        let r = if cmd == "merge" { parse(&v).merge_object(built) } else { parse(&v).merge_objectb(built) };
+        ours.push(op_line(cmd, r));
+    }
+
+    // append_array, _nodup and _b: an element onto an array-ish value.
+    for _ in 0..5000 {
+        let v = gen_arrayish(rng);
+        let mut element = Vec::new();
+        gen_plain(rng, 2, &mut element);
+        let cmd = rng.pick(&["append", "append_nodup", "appendb"]);
+        commands.push(format!("{cmd} {} {}", hex(&v), hex(&element)));
+        let built = parse(&element);
+        let r = match cmd {
+            "append_nodup" => parse(&v).append_array_nodup(built),
+            "appendb" => parse(&v).append_arrayb(built),
+            _ => parse(&v).append_array(built),
+        };
+        ours.push(op_line(cmd, r));
+    }
+    // append_nodup where the element is already present, so it is skipped.
+    for _ in 0..2000 {
+        let mut element = Vec::new();
+        gen_plain(rng, 2, &mut element);
+        let k = 1 + rng.below(3);
+        let mut hay = vec![b'['];
+        let pos = rng.below(k);
+        for i in 0..k {
+            if i > 0 {
+                hay.push(b',');
+            }
+            if i == pos {
+                hay.extend_from_slice(&element);
+            } else {
+                gen_plain(rng, 2, &mut hay);
+            }
+        }
+        hay.push(b']');
+        commands.push(format!("append_nodup {} {}", hex(&hay), hex(&element)));
+        ours.push(op_line("append_nodup", parse(&hay).append_array_nodup(parse(&element))));
+    }
+    // Elements at and over the nesting limit drive the ELNRNG branch of
+    // append: DEPTH_MAX is refused, DEPTH_MAX-1 accepted (into null and into
+    // a non-empty array).
+    let dm = json::DEPTH_MAX;
+    for (open, close) in [(&b"["[..], &b"]"[..]), (&b"{\"a\":"[..], &b"}"[..])] {
+        for n in [dm - 1, dm] {
+            let deep = gen_nested(open, close, n);
+            let bases: [(&str, &[u8]); 3] = [("append", b"null"), ("append", b"[1,2]"), ("appendb", b"[0]")];
+            for (cmd, base) in bases {
+                commands.push(format!("{cmd} {} {}", hex(base), hex(&deep)));
+                let built = parse(&deep);
+                let r = if cmd == "appendb" { parse(base).append_arrayb(built) } else { parse(base).append_array(built) };
+                ours.push(op_line(cmd, r));
+            }
+        }
+    }
+
+    // filter: remove a handful of keys from an object-ish value.
+    for _ in 0..5000 {
+        let v = gen_objectish(rng);
+        let count = rng.below(4);
+        let keys: Vec<Vec<u8>> = (0..count).map(|_| gen_field(rng)).collect();
+        let mut command = format!("filter {} {count}", hex(&v));
+        for k in &keys {
+            command.push(' ');
+            command.push_str(&hex(k));
+        }
+        commands.push(command);
+        ours.push(op_line("filter", parse(&v).filter(&keys)));
+    }
+
+    (commands, ours)
+}
+
+#[test]
+fn matches_upstream_on_variant_ops() {
+    let Some(oracle) = BusOracle::json_from_env(0) else { return };
+    let mut rng = Rng(oracle.seed ^ 0x0003_0901);
+    let (commands, ours) = ops_cases(&mut rng);
+    let starts = |p: &str| ours.iter().filter(|l| l.starts_with(p)).count();
+    let exact = |s: &str| ours.iter().filter(|l| l.as_str() == s).count();
+    let set_ok = starts("set_field r=1 ");
+    let set_einval = exact("set_field r=-22");
+    let set_euclean = exact("set_field r=-117");
+    let merge0 = starts("merge r=0 ") + starts("mergeb r=0 ");
+    let merge1 = starts("merge r=1 ") + starts("mergeb r=1 ");
+    let merge_einval = exact("merge r=-22") + exact("mergeb r=-22");
+    let append_ok = starts("append r=0 ") + starts("appendb r=0 ");
+    let append_einval = exact("append r=-22") + exact("appendb r=-22");
+    let append_deep = exact("append r=-48") + exact("appendb r=-48");
+    let nodup_skip = starts("append_nodup r=0 ");
+    let filter_removed = ours.iter().filter(|l| l.starts_with("filter r=") && !l.starts_with("filter r=0") && !l.starts_with("filter r=-")).count();
+    let filter_zero = starts("filter r=0 ");
+    eprintln!(
+        "json variant ops: {} cases; set_field {set_ok} set / {set_einval} EINVAL / {set_euclean} EUCLEAN; \
+         merge {merge0} noop / {merge1} merged / {merge_einval} EINVAL; append {append_ok} ok / {append_einval} EINVAL / \
+         {append_deep} too deep; nodup {nodup_skip} skipped; filter {filter_removed} removed / {filter_zero} unchanged",
+        commands.len(),
+    );
+    assert!(set_ok > 0 && set_einval > 0 && set_euclean > 0, "set_field corpus missed a branch");
+    assert!(merge0 > 0 && merge1 > 0 && merge_einval > 0, "merge corpus missed a branch");
+    assert!(append_ok > 0 && append_einval > 0 && append_deep > 0, "append corpus missed a branch");
+    assert!(nodup_skip > 0, "append_nodup never skipped a duplicate");
+    assert!(filter_removed > 0 && filter_zero > 0, "filter corpus missed a branch");
+    oracle.compare("json variant ops", &commands, &ours);
+}
+
 /// Whether two values are the same, but for the last bits of a real.
 fn same(a: &Variant, b: &Variant) -> bool {
     match (a, b) {
