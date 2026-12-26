@@ -93,6 +93,7 @@
 #include "sd-id128.h"
 #include "sd-json.h"
 
+#include "json-util.h"
 #include "log.h"
 #include "log-assert-critical.h"
 
@@ -902,6 +903,234 @@ cleanup:
         free(S);
 }
 
+/* --- sd_json_dispatch: a field table applied to an object ---
+ *
+ * The real C sd_json_dispatch() is driven through a fixed struct+table
+ * driver (no va_list is needed; dispatch is not variadic). Each field is
+ *
+ *   NAMEHEX:TYPECODE:DISPCODE:FIELDFLAGS
+ *
+ * NAMEHEX is the key's bytes as hex (empty for the empty key). TYPECODE is
+ * the sd_json_dispatch_field .type checked before the callback (inv =
+ * _SD_JSON_VARIANT_TYPE_INVALID). DISPCODE selects the .callback. FIELDFLAGS
+ * are the per-field flags (decimal). The command is
+ *
+ *   dispatch GFLAGS OBJ N  FIELD1 .. FIELDN
+ *
+ * GFLAGS the global flags (decimal), OBJ the object JSON text ("x"+hex, or
+ * "-" for a NULL variant, which dispatch treats as an empty object), N the
+ * field count. A userdata buffer of N slots is zeroed, each field's .offset
+ * points at its slot, sd_json_dispatch() is called, and the answer is
+ *
+ *   dispatch r=<ret> <slot0> .. <slotN-1>
+ *
+ * where <ret> is the return value and each slot is formatted by its DISPCODE,
+ * matching json_differential.rs. */
+
+typedef union {
+        char *str;
+        int64_t i64;
+        uint64_t u64;
+        int32_t i32;
+        uint32_t u32;
+        int16_t i16;
+        uint16_t u16;
+        int8_t i8;
+        uint8_t u8;
+        double d;
+        sd_json_variant *var;
+        sd_id128_t id;
+        bool b;
+        int in;
+        uid_t uid;
+} disp_slot;
+
+/* The callback for a DISPCODE, or NULL for "none"; *is_unsup / *is_var /
+ * *is_varn classify it for printing and cleanup. Returns 0 if DISPCODE is
+ * unknown (and sets *bad). */
+static sd_json_dispatch_callback_t disp_callback(const char *code, int *bad) {
+        *bad = 0;
+        if (strcmp(code, "cs") == 0)    return sd_json_dispatch_const_string;
+        if (strcmp(code, "s") == 0)     return sd_json_dispatch_string;
+        if (strcmp(code, "i8") == 0)    return sd_json_dispatch_int8;
+        if (strcmp(code, "i16") == 0)   return sd_json_dispatch_int16;
+        if (strcmp(code, "i32") == 0)   return sd_json_dispatch_int32;
+        if (strcmp(code, "i64") == 0)   return sd_json_dispatch_int64;
+        if (strcmp(code, "u8") == 0)    return sd_json_dispatch_uint8;
+        if (strcmp(code, "u16") == 0)   return sd_json_dispatch_uint16;
+        if (strcmp(code, "u32") == 0)   return sd_json_dispatch_uint32;
+        if (strcmp(code, "u64") == 0)   return sd_json_dispatch_uint64;
+        if (strcmp(code, "dbl") == 0)   return sd_json_dispatch_double;
+        if (strcmp(code, "bool") == 0)  return sd_json_dispatch_stdbool;
+        if (strcmp(code, "ibool") == 0) return sd_json_dispatch_intbool;
+        if (strcmp(code, "tri") == 0)   return sd_json_dispatch_tristate;
+        if (strcmp(code, "var") == 0)   return sd_json_dispatch_variant;
+        if (strcmp(code, "varn") == 0)  return sd_json_dispatch_variant_noref;
+        if (strcmp(code, "id128") == 0) return sd_json_dispatch_id128;
+        if (strcmp(code, "uid") == 0)   return sd_json_dispatch_uid_gid;
+        if (strcmp(code, "unsup") == 0) return sd_json_dispatch_unsupported;
+        if (strcmp(code, "none") == 0)  return NULL;
+        *bad = 1;
+        return NULL;
+}
+
+static sd_json_variant_type_t disp_type(const char *code, int *bad) {
+        *bad = 0;
+        if (strcmp(code, "inv") == 0)  return _SD_JSON_VARIANT_TYPE_INVALID;
+        if (strcmp(code, "str") == 0)  return SD_JSON_VARIANT_STRING;
+        if (strcmp(code, "int") == 0)  return SD_JSON_VARIANT_INTEGER;
+        if (strcmp(code, "uint") == 0) return SD_JSON_VARIANT_UNSIGNED;
+        if (strcmp(code, "real") == 0) return SD_JSON_VARIANT_REAL;
+        if (strcmp(code, "num") == 0)  return SD_JSON_VARIANT_NUMBER;
+        if (strcmp(code, "bool") == 0) return SD_JSON_VARIANT_BOOLEAN;
+        if (strcmp(code, "arr") == 0)  return SD_JSON_VARIANT_ARRAY;
+        if (strcmp(code, "obj") == 0)  return SD_JSON_VARIANT_OBJECT;
+        if (strcmp(code, "null") == 0) return SD_JSON_VARIANT_NULL;
+        *bad = 1;
+        return _SD_JSON_VARIANT_TYPE_INVALID;
+}
+
+static void print_slot(const char *code, const disp_slot *s) {
+        if (strcmp(code, "cs") == 0 || strcmp(code, "s") == 0) {
+                if (s->str) { putchar('x'); print_hex(s->str); }
+                else putchar('-');
+        } else if (strcmp(code, "i8") == 0)    printf("%d", (int) s->i8);
+        else if (strcmp(code, "i16") == 0)     printf("%d", (int) s->i16);
+        else if (strcmp(code, "i32") == 0)     printf("%" PRId32, s->i32);
+        else if (strcmp(code, "i64") == 0)     printf("%" PRId64, s->i64);
+        else if (strcmp(code, "u8") == 0)      printf("%u", (unsigned) s->u8);
+        else if (strcmp(code, "u16") == 0)     printf("%u", (unsigned) s->u16);
+        else if (strcmp(code, "u32") == 0)     printf("%" PRIu32, s->u32);
+        else if (strcmp(code, "u64") == 0)     printf("%" PRIu64, s->u64);
+        else if (strcmp(code, "dbl") == 0) {
+                uint64_t bits;
+                memcpy(&bits, &s->d, sizeof bits);
+                printf("%016" PRIx64, bits);
+        } else if (strcmp(code, "bool") == 0)  printf("%d", (int) !!s->b);
+        else if (strcmp(code, "ibool") == 0 || strcmp(code, "tri") == 0) printf("%d", s->in);
+        else if (strcmp(code, "var") == 0 || strcmp(code, "varn") == 0) {
+                if (s->var) print_fmt0(s->var);
+                else putchar('-');
+        } else if (strcmp(code, "id128") == 0) {
+                for (int i = 0; i < 16; i++)
+                        printf("%02x", s->id.bytes[i]);
+        } else if (strcmp(code, "uid") == 0)   printf("%u", (unsigned) s->uid);
+        else putchar('-'); /* none / unsupported */
+}
+
+#define DISP_MAX 64
+
+static void do_dispatch(char **argv, int argc) {
+        if (argc < 4) { printf("dispatch perr\n"); return; }
+        sd_json_dispatch_flags_t gflags = (sd_json_dispatch_flags_t) strtoul(argv[1], NULL, 10);
+        int n = (int) strtol(argv[3], NULL, 10);
+        if (n < 0 || n > DISP_MAX || 4 + n > argc) { printf("dispatch perr\n"); return; }
+
+        /* The object: parse OBJ, or NULL for "-". */
+        sd_json_variant *v = NULL;
+        int parsed_ok = 1;
+        if (!(argv[2][0] == '-' && argv[2][1] == 0)) {
+                char *s = arg_bytes(argv[2]);
+                int r = sd_json_parse(s, 0, &v, NULL, NULL);
+                free(s);
+                if (r < 0) parsed_ok = 0;
+        }
+        if (!parsed_ok) { printf("dispatch perr\n"); sd_json_variant_unref(v); return; }
+
+        sd_json_dispatch_field table[DISP_MAX + 1];
+        char *names[DISP_MAX];
+        const char *codes[DISP_MAX];
+        disp_slot slots[DISP_MAX];
+        memset(table, 0, sizeof table);
+        memset(slots, 0, sizeof slots);
+
+        int ok = 1;
+        for (int i = 0; i < n && ok; i++) {
+                /* FIELD = NAMEHEX:TYPECODE:DISPCODE:FIELDFLAGS, walked by
+                 * hand (NAMEHEX may be empty). */
+                char *fld = argv[4 + i];
+                char *c1 = strchr(fld, ':');
+                if (!c1) { ok = 0; break; }
+                *c1 = 0;
+                char *tcode = c1 + 1;
+                char *c2 = strchr(tcode, ':');
+                if (!c2) { ok = 0; break; }
+                *c2 = 0;
+                char *dcode = c2 + 1;
+                char *c3 = strchr(dcode, ':');
+                if (!c3) { ok = 0; break; }
+                *c3 = 0;
+                char *fflags = c3 + 1;
+
+                /* NAMEHEX (possibly empty) -> NUL-terminated bytes. */
+                size_t nn = strlen(fld) / 2;
+                char *name = malloc(nn + 1);
+                if (!name) exit(3);
+                for (size_t k = 0; k < nn; k++)
+                        name[k] = (char) (unhex(fld[2*k]) << 4 | unhex(fld[2*k + 1]));
+                name[nn] = 0;
+                names[i] = name;
+                codes[i] = dcode;
+
+                int bad = 0;
+                sd_json_variant_type_t ty = disp_type(tcode, &bad);
+                if (bad) { ok = 0; break; }
+                sd_json_dispatch_callback_t cb = disp_callback(dcode, &bad);
+                if (bad) { ok = 0; break; }
+
+                table[i] = (sd_json_dispatch_field) {
+                        .name = name,
+                        .type = ty,
+                        .callback = cb,
+                        .flags = (sd_json_dispatch_flags_t) strtoul(fflags, NULL, 10),
+                        .offset = (size_t) ((char*) &slots[i] - (char*) slots),
+                };
+        }
+
+        if (!ok) {
+                printf("dispatch perr\n");
+                for (int i = 0; i < n; i++)
+                        free(names[i]);
+                sd_json_variant_unref(v);
+                return;
+        }
+        /* table[n] is the zeroed terminator (name == NULL). */
+
+        int r = sd_json_dispatch(v, table, gflags, slots);
+
+        printf("dispatch r=%d", r);
+        for (int i = 0; i < n; i++) {
+                putchar(' ');
+                print_slot(codes[i], &slots[i]);
+        }
+        putchar('\n');
+
+        /* Cleanup: const_string/variant_noref hold borrowed pointers;
+         * string/variant own what they wrote. */
+        for (int i = 0; i < n; i++) {
+                if (strcmp(codes[i], "s") == 0)
+                        free(slots[i].str);
+                else if (strcmp(codes[i], "var") == 0)
+                        sd_json_variant_unref(slots[i].var);
+                free(names[i]);
+        }
+        sd_json_variant_unref(v);
+}
+
+/* json_dashify() / json_underscorify() over a NUL-free byte string ("x"+hex).
+ * The answer is "<cmd> <len>:<hex>" of the transformed string. */
+static void do_dashify(const char *cmd, const char *a) {
+        char *s = arg_bytes(a);
+        if (!s) { printf("%s perr\n", cmd); return; }
+        char *r = strcmp(cmd, "dashify") == 0 ? json_dashify(s) : json_underscorify(s);
+        size_t len = strlen(r);
+        printf("%s %zu:", cmd, len);
+        for (size_t i = 0; i < len; i++)
+                printf("%02x", (unsigned char) r[i]);
+        putchar('\n');
+        free(s);
+}
+
 int main(void) {
         char *line = NULL;
         size_t cap = 0;
@@ -952,6 +1181,10 @@ int main(void) {
                         do_filter(argv, argc);
                 else if (strcmp(argv[0], "build") == 0)
                         do_build(argv, argc);
+                else if (strcmp(argv[0], "dispatch") == 0)
+                        do_dispatch(argv, argc);
+                else if ((strcmp(argv[0], "dashify") == 0 || strcmp(argv[0], "underscorify") == 0) && argc >= 2)
+                        do_dashify(argv[0], argv[1]);
                 else {
                         fprintf(stderr, "unknown command %s\n", argv[0]);
                         return 2;

@@ -106,6 +106,17 @@ pub const ENOTUNIQ: i32 = 76;
 /// `EUCLEAN`: a string is not valid UTF-8.
 pub const EUCLEAN: i32 = 117;
 
+/// `ENXIO`: a mandatory field of a dispatch table is missing.
+pub const ENXIO: i32 = 6;
+
+/// `ERANGE`: a dispatched number does not fit the field's width, or (with
+/// `DISPATCH_STRICT`) a field holds the value reserved for null.
+pub const ERANGE: i32 = 34;
+
+/// `EADDRNOTAVAIL`: an object field has no entry in the dispatch table and
+/// extensions are not allowed.
+pub const EADDRNOTAVAIL: i32 = 99;
+
 /// `DEPTH_MAX`
 pub const DEPTH_MAX: usize = 2048;
 
@@ -4512,6 +4523,712 @@ impl Variant {
                 },
             }
         }
+    }
+}
+
+// --- sd_json_dispatch: a table of fields applied to an object ---
+//
+// `sd_json_dispatch()` walks an object's fields, matches each against a
+// table of `(name, type, callback, flags)` entries and runs the matching
+// callback to extract a typed value. Upstream writes each value through a
+// `void *userdata` at a byte offset; here the extraction is modelled as a
+// typed sink ([`Slot`] per table entry), with no pointer and no offset.
+// `dispatch_userdata()` is this structural keying, not a function of its
+// own. Flags, order of checks, the return value (the count of handled
+// fields, or a negative errno) and which errno is returned all follow
+// v263; `json_differential.rs` compares against it.
+//
+// Not ported yet: the string-to-number fallback
+// of `sd_json_dispatch_int*/uint*/double` (upstream's `safe_atoi64()`,
+// `safe_atou64()`, `safe_atod()` on a string value, which balloon); the
+// `SD_JSON_STRICT` `string_is_safe()` check of `const_string`
+// (a glob-allowing variant not ported); `sd_json_dispatch_strv()` and
+// `sd_json_dispatch_signal()` (the latter needs `signal_from_string()`);
+// the `POINTER_MAX` wildcard field and the `bad` callback of
+// `sd_json_dispatch_full()`.
+
+/// `SD_JSON_PERMISSIVE`: a parse error for a field or the whole object is
+/// not fatal.
+pub const DISPATCH_PERMISSIVE: u32 = 1 << 0;
+
+/// `SD_JSON_MANDATORY`: the field must be present.
+pub const DISPATCH_MANDATORY: u32 = 1 << 1;
+
+/// `SD_JSON_STRICT`: stricter validation (here: a `uint*` field may not
+/// hold the value reserved for null).
+pub const DISPATCH_STRICT: u32 = 1 << 5;
+
+/// `SD_JSON_ALLOW_EXTENSIONS`: allow object fields with no table entry.
+pub const DISPATCH_ALLOW_EXTENSIONS: u32 = 1 << 7;
+
+/// `SD_JSON_NULLABLE`: allow both the field's type and null.
+pub const DISPATCH_NULLABLE: u32 = 1 << 8;
+
+/// `SD_JSON_REFUSE_NULL`: never allow null, whatever the type.
+pub const DISPATCH_REFUSE_NULL: u32 = 1 << 9;
+
+/// `SD_JSON_NULL_TO_ZERO`: a null numeric field maps to zero, not to the
+/// all-ones value.
+pub const DISPATCH_NULL_TO_ZERO: u32 = 1 << 10;
+
+/// The per-type callback a field's value goes through, one for each
+/// `sd_json_dispatch_*` dispatcher ported.
+#[verifier::external_derive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatcher {
+    /// `sd_json_dispatch_string()` / `sd_json_dispatch_const_string()`:
+    /// value-identical here (a freshly owned string vs. a borrowed one).
+    String,
+    ConstString,
+    /// `sd_json_dispatch_int8/16/32/64()`.
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    /// `sd_json_dispatch_uint8/16/32/64()`.
+    Uint8,
+    Uint16,
+    Uint32,
+    Uint64,
+    /// `sd_json_dispatch_double()`.
+    Double,
+    /// `sd_json_dispatch_stdbool()`.
+    Stdbool,
+    /// `sd_json_dispatch_intbool()`.
+    Intbool,
+    /// `sd_json_dispatch_tristate()`.
+    Tristate,
+    /// `sd_json_dispatch_variant()` / `sd_json_dispatch_variant_noref()`:
+    /// value-identical here (a ref taken vs. not).
+    Variant,
+    VariantNoref,
+    /// `sd_json_dispatch_id128()`.
+    Id128,
+    /// `sd_json_dispatch_uid_gid()`.
+    UidGid,
+    /// `sd_json_dispatch_unsupported()`: always `EINVAL`.
+    Unsupported,
+}
+
+/// One field of a dispatch table (`sd_json_dispatch_field`): the key name
+/// (a NUL-free byte string), the type `sd_json_dispatch()` checks before
+/// the callback (`None` is `_SD_JSON_VARIANT_TYPE_INVALID`, no check), the
+/// callback (`None` for an entry with no callback — the field is only
+/// marked present), and the per-field flags.
+#[verifier::external_derive]
+#[derive(Clone, Debug)]
+pub struct DispatchField {
+    pub name: Vec<u8>,
+    pub typ: Option<JsonType>,
+    pub dispatcher: Option<Dispatcher>,
+    pub flags: u32,
+}
+
+/// The typed value a dispatcher writes into its slot, and the slot's
+/// initial state (`dispatch_userdata()` points each field at a distinct
+/// slot). An error or an absent field leaves the slot at its initial
+/// value.
+#[verifier::external_derive]
+#[derive(Clone, Debug)]
+pub enum Slot {
+    /// string / const_string: the bytes, or null (a `NULL` pointer).
+    Str(Option<Vec<u8>>),
+    /// int8/16/32/64 (widened).
+    I64(i64),
+    /// uint8/16/32/64 and uid_gid (widened).
+    U64(u64),
+    /// double: the real, or `None` for the null-mapped NaN.
+    Real(Option<f64>),
+    /// stdbool.
+    Bool(bool),
+    /// intbool / tristate.
+    Int(i32),
+    /// id128.
+    Id128([u8; 16]),
+    /// variant / variant_noref: the stored value, or null.
+    Var(Option<Variant>),
+    /// a field with no callback, or `unsupported`: nothing observable.
+    Unit,
+}
+
+/// The result of [`dispatch`]: the return value (`Ok` the count of handled
+/// fields, `Err` a negative errno) and the final state of each table
+/// field's slot, in table order.
+#[verifier::external_derive]
+#[derive(Clone, Debug)]
+pub struct Dispatched {
+    pub result: Result<i32, i32>,
+    pub slots: Vec<Slot>,
+}
+
+/// What one dispatcher callback did, as a C `int` return models it: a
+/// non-negative return (handled; `Some` writes the slot, `None` leaves it)
+/// or a negative return carrying the positive errno.
+enum DispResult {
+    Done(Option<Slot>),
+    Fail(i32),
+}
+
+/// `sd_json_dispatch_int64()` without its string-to-decimal fallback: null
+/// maps to zero or `-1` by `SD_JSON_NULL_TO_ZERO`, a non-integer is
+/// `EINVAL`, otherwise the integer value.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_int64 partial
+fn disp_int64(value: &Variant, flags: u32) -> (r: Result<i64, i32>) {
+    if value.is_null() {
+        return Ok(if flags & DISPATCH_NULL_TO_ZERO != 0 {
+            0
+        } else {
+            -1
+        });
+    }
+    if !value.is_integer() {
+        return Err(EINVAL);
+    }
+    Ok(value.integer())
+}
+
+/// `sd_json_dispatch_uint64()` without its string-to-decimal fallback: null
+/// maps to zero or `UINT64_MAX`, a non-unsigned is `EINVAL`; with
+/// `SD_JSON_STRICT` the value reserved for null is `ERANGE`.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_uint64 partial
+fn disp_uint64(value: &Variant, flags: u32) -> (r: Result<u64, i32>) {
+    if value.is_null() {
+        return Ok(if flags & DISPATCH_NULL_TO_ZERO != 0 {
+            0
+        } else {
+            u64::MAX
+        });
+    }
+    if !value.is_unsigned() {
+        return Err(EINVAL);
+    }
+    let v = value.unsigned();
+    if flags & DISPATCH_STRICT != 0 {
+        let reserved = if flags & DISPATCH_NULL_TO_ZERO != 0 {
+            0
+        } else {
+            u64::MAX
+        };
+        if v == reserved {
+            return Err(ERANGE);
+        }
+    }
+    Ok(v)
+}
+
+/// `sd_json_dispatch_int32()`: null maps to zero or `-1`, otherwise
+/// `int64` range-checked to `[INT32_MIN, INT32_MAX]`.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_int32 partial
+fn disp_int32(value: &Variant, flags: u32) -> (r: Result<i64, i32>) {
+    if value.is_null() {
+        return Ok(if flags & DISPATCH_NULL_TO_ZERO != 0 { 0 } else { -1 });
+    }
+    match disp_int64(value, flags) {
+        Err(e) => Err(e),
+        Ok(i) => if i < i32::MIN as i64 || i > i32::MAX as i64 {
+            Err(ERANGE)
+        } else {
+            Ok(i)
+        },
+    }
+}
+
+/// `sd_json_dispatch_int16()`.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_int16 partial
+fn disp_int16(value: &Variant, flags: u32) -> (r: Result<i64, i32>) {
+    if value.is_null() {
+        return Ok(if flags & DISPATCH_NULL_TO_ZERO != 0 { 0 } else { -1 });
+    }
+    match disp_int64(value, flags) {
+        Err(e) => Err(e),
+        Ok(i) => if i < i16::MIN as i64 || i > i16::MAX as i64 {
+            Err(ERANGE)
+        } else {
+            Ok(i)
+        },
+    }
+}
+
+/// `sd_json_dispatch_int8()`.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_int8 partial
+fn disp_int8(value: &Variant, flags: u32) -> (r: Result<i64, i32>) {
+    if value.is_null() {
+        return Ok(if flags & DISPATCH_NULL_TO_ZERO != 0 { 0 } else { -1 });
+    }
+    match disp_int64(value, flags) {
+        Err(e) => Err(e),
+        Ok(i) => if i < i8::MIN as i64 || i > i8::MAX as i64 {
+            Err(ERANGE)
+        } else {
+            Ok(i)
+        },
+    }
+}
+
+/// `sd_json_dispatch_uint32()`: null maps to zero or `UINT32_MAX`,
+/// otherwise `uint64` range-checked to `[0, UINT32_MAX]`.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_uint32 partial
+fn disp_uint32(value: &Variant, flags: u32) -> (r: Result<u64, i32>) {
+    if value.is_null() {
+        return Ok(if flags & DISPATCH_NULL_TO_ZERO != 0 { 0 } else { u32::MAX as u64 });
+    }
+    match disp_uint64(value, flags) {
+        Err(e) => Err(e),
+        Ok(u) => if u > u32::MAX as u64 {
+            Err(ERANGE)
+        } else {
+            Ok(u)
+        },
+    }
+}
+
+/// `sd_json_dispatch_uint16()`.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_uint16 partial
+fn disp_uint16(value: &Variant, flags: u32) -> (r: Result<u64, i32>) {
+    if value.is_null() {
+        return Ok(if flags & DISPATCH_NULL_TO_ZERO != 0 { 0 } else { u16::MAX as u64 });
+    }
+    match disp_uint64(value, flags) {
+        Err(e) => Err(e),
+        Ok(u) => if u > u16::MAX as u64 {
+            Err(ERANGE)
+        } else {
+            Ok(u)
+        },
+    }
+}
+
+/// `sd_json_dispatch_uint8()`.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_uint8 partial
+fn disp_uint8(value: &Variant, flags: u32) -> (r: Result<u64, i32>) {
+    if value.is_null() {
+        return Ok(if flags & DISPATCH_NULL_TO_ZERO != 0 { 0 } else { u8::MAX as u64 });
+    }
+    match disp_uint64(value, flags) {
+        Err(e) => Err(e),
+        Ok(u) => if u > u8::MAX as u64 {
+            Err(ERANGE)
+        } else {
+            Ok(u)
+        },
+    }
+}
+
+/// `sd_json_dispatch_const_string()`/`sd_json_dispatch_string()` without
+/// the `SD_JSON_STRICT` check: null maps to a `NULL` pointer, a non-string
+/// is `EINVAL`, otherwise the string's bytes.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_const_string partial
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_string partial
+fn disp_string(value: &Variant, _flags: u32) -> (r: Result<Slot, i32>) {
+    if value.is_null() {
+        return Ok(Slot::Str(None));
+    }
+    match value.string() {
+        Some(s) => Ok(Slot::Str(Some(to_vec(s)))),
+        None => Err(EINVAL),
+    }
+}
+
+/// `sd_json_dispatch_id128()`: null is the all-zero ID, a non-string is
+/// `EINVAL`, otherwise `sd_id128_from_string()` (`EINVAL` on failure).
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_id128 tested=json_differential
+fn disp_id128(value: &Variant, _flags: u32) -> (r: Result<[u8; 16], i32>) {
+    if value.is_null() {
+        return Ok([0u8; 16]);
+    }
+    match value.string() {
+        None => Err(EINVAL),
+        Some(s) =>
+            match id128::from_string(s) {
+                Some(id) => Ok(id),
+                None => Err(EINVAL),
+            },
+    }
+}
+
+/// `sd_json_dispatch_uid_gid()`: null is `UID_INVALID`, otherwise a
+/// `uint32` that must satisfy `uid_is_valid()` (not `0xFFFFFFFF` or
+/// `0xFFFF`), else `EINVAL`.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_uid_gid partial
+// port: src/basic/user-util.c uid_is_valid tested=json_differential
+fn disp_uid_gid(value: &Variant, flags: u32) -> (r: Result<u64, i32>) {
+    if value.is_null() {
+        return Ok(0xFFFF_FFFF);
+    }
+    match disp_uint32(value, flags) {
+        Err(e) => Err(e),
+        Ok(u) => {
+            let k = (u & 0xFFFF_FFFF) as u32;
+            if k == 0xFFFF_FFFF || k == 0xFFFF {
+                Err(EINVAL)
+            } else {
+                Ok(k as u64)
+            }
+        }
+    }
+}
+
+/// Wrap a dispatcher helper's `Result<value, errno>` as a [`DispResult`].
+fn done_or_fail(r: Result<Slot, i32>) -> (o: DispResult) {
+    match r {
+        Ok(slot) => DispResult::Done(Some(slot)),
+        Err(e) => DispResult::Fail(e),
+    }
+}
+
+/// Run one dispatcher over a value, as its C callback would, returning the
+/// C `int` outcome and the slot it writes. The simple dispatchers are
+/// handled inline here.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_double partial
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_stdbool tested=json_differential
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_intbool tested=json_differential
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_tristate tested=json_differential
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_variant tested=json_differential
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_variant_noref tested=json_differential
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_unsupported tested=json_differential
+fn run_dispatcher(d: Dispatcher, value: &Variant, flags: u32) -> (r: DispResult) {
+    match d {
+        Dispatcher::String => done_or_fail(disp_string(value, flags)),
+        Dispatcher::ConstString => done_or_fail(disp_string(value, flags)),
+        Dispatcher::Int8 => done_or_fail(match disp_int8(value, flags) {
+            Ok(i) => Ok(Slot::I64(i)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Int16 => done_or_fail(match disp_int16(value, flags) {
+            Ok(i) => Ok(Slot::I64(i)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Int32 => done_or_fail(match disp_int32(value, flags) {
+            Ok(i) => Ok(Slot::I64(i)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Int64 => done_or_fail(match disp_int64(value, flags) {
+            Ok(i) => Ok(Slot::I64(i)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Uint8 => done_or_fail(match disp_uint8(value, flags) {
+            Ok(u) => Ok(Slot::U64(u)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Uint16 => done_or_fail(match disp_uint16(value, flags) {
+            Ok(u) => Ok(Slot::U64(u)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Uint32 => done_or_fail(match disp_uint32(value, flags) {
+            Ok(u) => Ok(Slot::U64(u)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Uint64 => done_or_fail(match disp_uint64(value, flags) {
+            Ok(u) => Ok(Slot::U64(u)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Double => {
+            if value.is_null() {
+                DispResult::Done(Some(Slot::Real(None)))
+            } else if !value.is_real() {
+                DispResult::Fail(EINVAL)
+            } else {
+                DispResult::Done(Some(Slot::Real(Some(value.real()))))
+            }
+        }
+        Dispatcher::Stdbool => {
+            if value.is_null() {
+                DispResult::Done(Some(Slot::Bool(false)))
+            } else if !value.is_boolean() {
+                DispResult::Fail(EINVAL)
+            } else {
+                DispResult::Done(Some(Slot::Bool(value.boolean())))
+            }
+        }
+        Dispatcher::Intbool => {
+            if value.is_null() {
+                DispResult::Done(Some(Slot::Int(0)))
+            } else if !value.is_boolean() {
+                DispResult::Fail(EINVAL)
+            } else {
+                DispResult::Done(Some(Slot::Int(if value.boolean() { 1 } else { 0 })))
+            }
+        }
+        Dispatcher::Tristate => {
+            if value.is_null() {
+                DispResult::Done(Some(Slot::Int(-1)))
+            } else if !value.is_boolean() {
+                DispResult::Fail(EINVAL)
+            } else {
+                DispResult::Done(Some(Slot::Int(if value.boolean() { 1 } else { 0 })))
+            }
+        }
+        Dispatcher::Variant => DispResult::Done(Some(Slot::Var(Some(value.clone())))),
+        Dispatcher::VariantNoref => DispResult::Done(Some(Slot::Var(Some(value.clone())))),
+        Dispatcher::Id128 => done_or_fail(match disp_id128(value, flags) {
+            Ok(id) => Ok(Slot::Id128(id)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::UidGid => done_or_fail(match disp_uid_gid(value, flags) {
+            Ok(u) => Ok(Slot::U64(u)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Unsupported => DispResult::Fail(EINVAL),
+    }
+}
+
+/// The initial state of a field's slot, by its dispatcher.
+fn init_slot(d: Option<Dispatcher>) -> (r: Slot) {
+    match d {
+        Some(Dispatcher::String) => Slot::Str(None),
+        Some(Dispatcher::ConstString) => Slot::Str(None),
+        Some(Dispatcher::Int8) => Slot::I64(0),
+        Some(Dispatcher::Int16) => Slot::I64(0),
+        Some(Dispatcher::Int32) => Slot::I64(0),
+        Some(Dispatcher::Int64) => Slot::I64(0),
+        Some(Dispatcher::Uint8) => Slot::U64(0),
+        Some(Dispatcher::Uint16) => Slot::U64(0),
+        Some(Dispatcher::Uint32) => Slot::U64(0),
+        Some(Dispatcher::Uint64) => Slot::U64(0),
+        Some(Dispatcher::UidGid) => Slot::U64(0),
+        Some(Dispatcher::Double) => Slot::Real(Some(0.0f64)),
+        Some(Dispatcher::Stdbool) => Slot::Bool(false),
+        Some(Dispatcher::Intbool) => Slot::Int(0),
+        Some(Dispatcher::Tristate) => Slot::Int(0),
+        Some(Dispatcher::Id128) => Slot::Id128([0u8; 16]),
+        Some(Dispatcher::Variant) => Slot::Var(None),
+        Some(Dispatcher::VariantNoref) => Slot::Var(None),
+        Some(Dispatcher::Unsupported) => Slot::Unit,
+        None => Slot::Unit,
+    }
+}
+
+/// The first table entry whose name equals `key`, if any (`POINTER_MAX`
+/// wildcard not modelled). The index is always within the table.
+fn find_field(table: &Vec<DispatchField>, key: &[u8]) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(pi) => pi < table.len(),
+            None => true,
+        },
+{
+    let m = table.len();
+    let mut p = 0;
+    while p < m
+        invariant
+            p <= m,
+            m == table.len(),
+        decreases m - p,
+    {
+        if bytes_eq(table[p].name.as_slice(), key) {
+            return Some(p);
+        }
+        p += 1;
+    }
+    None
+}
+
+/// `sd_json_dispatch()` (with `bad = NULL`): apply `table` to the object
+/// `v` under `flags`. A `NULL` object is modelled as an empty object by
+/// the caller. Returns the count of handled fields, or the first fatal
+/// errno, and the final slot of each field.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch_full partial
+// port: src/libsystemd/sd-json/sd-json.c sd_json_dispatch tested=json_differential
+pub fn dispatch(v: &Variant, table: &Vec<DispatchField>, flags: u32) -> (r: Dispatched)
+    ensures
+        r.slots.len() == table.len(),
+{
+    let m = table.len();
+    // The initial slot of each field, in table order.
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut j = 0;
+    while j < m
+        invariant
+            j <= m,
+            m == table.len(),
+            slots.len() == j,
+        decreases m - j,
+    {
+        slots.push(init_slot(table[j].dispatcher));
+        j += 1;
+    }
+    match v {
+        Variant::Object(e) => {
+            // found[p]: whether table entry p has been matched.
+            let mut found: Vec<bool> = Vec::new();
+            let mut f = 0;
+            while f < m
+                invariant
+                    f <= m,
+                    m == table.len(),
+                    found.len() == f,
+                decreases m - f,
+            {
+                found.push(false);
+                f += 1;
+            }
+            let n = e.len();
+            let pairs = n / 2;
+            let mut done: usize = 0;
+            let mut p2 = 0;
+            while p2 < pairs
+                invariant
+                    p2 <= pairs,
+                    pairs == n / 2,
+                    n == e.len(),
+                    done <= p2,
+                    slots.len() == m,
+                    found.len() == m,
+                    m == table.len(),
+                decreases pairs - p2,
+            {
+                let ki = 2 * p2;
+                assert(ki + 1 < n);
+                let keyslice: Option<&[u8]> = match &e[ki] {
+                    Variant::String(s) => Some(s.as_slice()),
+                    _ => None,
+                };
+                let value = &e[ki + 1];
+                let matched = match keyslice {
+                    Some(ks) => find_field(table, ks),
+                    None => None,
+                };
+                match matched {
+                    Some(pi) => {
+                        let merged = flags | table[pi].flags;
+                        // The type check: an explicit type must match,
+                        // unless the value is null and the field is
+                        // nullable.
+                        let type_ok = match table[pi].typ {
+                            Some(t) => value.has_type(t) || (merged & DISPATCH_NULLABLE != 0
+                                && value.is_null()),
+                            None => true,
+                        };
+                        // The type check and the refuse-null check both give
+                        // EINVAL; a duplicate gives ENOTUNIQ. On any of them,
+                        // PERMISSIVE skips the field instead.
+                        let type_bad = !type_ok || (merged & DISPATCH_REFUSE_NULL != 0 && value.is_null());
+                        if type_bad {
+                            if merged & DISPATCH_PERMISSIVE == 0 {
+                                return Dispatched { result: Err(EINVAL), slots };
+                            }
+                        } else if found[pi] {
+                            if merged & DISPATCH_PERMISSIVE == 0 {
+                                return Dispatched { result: Err(ENOTUNIQ), slots };
+                            }
+                        } else {
+                            found.set(pi, true);
+                            let mut failed = false;
+                            let mut ecode: i32 = 0;
+                            if let Some(d) = table[pi].dispatcher {
+                                match run_dispatcher(d, value, merged) {
+                                    DispResult::Done(w) =>
+                                        if let Some(slot) = w {
+                                            slots.set(pi, slot);
+                                        },
+                                    DispResult::Fail(ec) => {
+                                        failed = true;
+                                        ecode = ec;
+                                    }
+                                }
+                            }
+                            if failed {
+                                if merged & DISPATCH_PERMISSIVE == 0 {
+                                    return Dispatched { result: Err(ecode), slots };
+                                }
+                            } else {
+                                done = done + 1;
+                            }
+                        }
+                    }
+                    None => {
+                        // No table entry (`bad` callback not modelled):
+                        // skip when extensions or permissive are allowed,
+                        // else EADDRNOTAVAIL.
+                        if flags & (DISPATCH_ALLOW_EXTENSIONS | DISPATCH_PERMISSIVE) == 0 {
+                            return Dispatched { result: Err(EADDRNOTAVAIL), slots };
+                        }
+                    }
+                }
+                p2 += 1;
+            }
+            // Mandatory fields that never matched.
+            let mut p = 0;
+            while p < m
+                invariant
+                    p <= m,
+                    m == table.len(),
+                    found.len() == m,
+                    slots.len() == m,
+                decreases m - p,
+            {
+                if table[p].flags & DISPATCH_MANDATORY != 0 && !found[p] {
+                    let merged = table[p].flags | flags;
+                    if merged & DISPATCH_PERMISSIVE == 0 {
+                        return Dispatched { result: Err(ENXIO), slots };
+                    }
+                }
+                p += 1;
+            }
+            Dispatched { result: Ok(done as i32), slots }
+        }
+        _ => {
+            if flags & DISPATCH_PERMISSIVE != 0 {
+                Dispatched { result: Ok(0), slots }
+            } else {
+                Dispatched { result: Err(EINVAL), slots }
+            }
+        }
+    }
+}
+
+/// `json_underscorify()`: `-`, `+` and `_` all become `_`, every other
+/// byte is left alone. In place over the bytes before the first NUL (the C
+/// string); bytes from a NUL on are left as they are.
+// port: src/libsystemd/sd-json/sd-json.c json_underscorify tested=json_differential
+pub fn json_underscorify(p: &mut Vec<u8>)
+    ensures
+        final(p).len() == old(p).len(),
+{
+    let n = p.len();
+    let mut i = 0;
+    while i < n
+        invariant
+            i <= n,
+            n == p.len(),
+            p.len() == old(p).len(),
+        decreases n - i,
+    {
+        let c = p[i];
+        if c == 0 {
+            return ;
+        }
+        if c == b'_' || c == b'-' || c == b'+' {
+            p.set(i, b'_');
+        }
+        i += 1;
+    }
+}
+
+/// `json_dashify()`: `-`, `+` and `_` all become `-`, every other byte is
+/// left alone. In place over the bytes before the first NUL.
+// port: src/libsystemd/sd-json/sd-json.c json_dashify tested=json_differential
+pub fn json_dashify(p: &mut Vec<u8>)
+    ensures
+        final(p).len() == old(p).len(),
+{
+    let n = p.len();
+    let mut i = 0;
+    while i < n
+        invariant
+            i <= n,
+            n == p.len(),
+            p.len() == old(p).len(),
+        decreases n - i,
+    {
+        let c = p[i];
+        if c == 0 {
+            return ;
+        }
+        if c == b'_' || c == b'-' || c == b'+' {
+            p.set(i, b'-');
+        }
+        i += 1;
     }
 }
 

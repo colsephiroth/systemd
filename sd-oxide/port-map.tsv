@@ -2751,7 +2751,7 @@ src/basic/user-util.c	synthesize_nobody	6	ported	sd_unit_file::facts::synthesize
 src/basic/user-util.c	synthesize_user_creds	27	not-started
 src/basic/user-util.c	sysconf_ngroups_max	9	not-started
 src/basic/user-util.c	take_etc_passwd_lock	14	not-started
-src/basic/user-util.c	uid_is_valid	7	not-started
+src/basic/user-util.c	uid_is_valid	7	tested	sd_verified::json::disp_uid_gid	json_differential
 src/basic/user-util.c	uid_to_name	17	not-started
 src/basic/user-util.c	valid_gecos	11	not-started
 src/basic/user-util.c	valid_home	15	not-started
@@ -7806,7 +7806,7 @@ src/libsystemd/sd-json/json-util.h	json_variant_unhex_iovec	3	not-started
 src/libsystemd/sd-json/sd-json.c	dispatch_userdata	5	not-started
 src/libsystemd/sd-json/sd-json.c	inc_lines_columns	26	tested	sd_verified::json::inc_lines_columns	json_differential
 src/libsystemd/sd-json/sd-json.c	json_cmp_strings	6	tested	sd_verified::json::Variant::sort	json_differential
-src/libsystemd/sd-json/sd-json.c	json_dashify	7	not-started
+src/libsystemd/sd-json/sd-json.c	json_dashify	7	tested	sd_verified::json::json_dashify	json_differential
 src/libsystemd/sd-json/sd-json.c	json_format	157	partial	sd_verified::json::format_into
 src/libsystemd/sd-json/sd-json.c	json_format_string	38	partial	sd_verified::json::format_string
 src/libsystemd/sd-json/sd-json.c	json_log_internal	57	not-started
@@ -7822,7 +7822,7 @@ src/libsystemd/sd-json/sd-json.c	json_source_unref	1	not-started
 src/libsystemd/sd-json/sd-json.c	json_source_unrefp	1	not-started
 src/libsystemd/sd-json/sd-json.c	json_stack_release	4	not-started
 src/libsystemd/sd-json/sd-json.c	json_tokenize	140	tested	sd_verified::json::tokenize	json_differential
-src/libsystemd/sd-json/sd-json.c	json_underscorify	7	not-started
+src/libsystemd/sd-json/sd-json.c	json_underscorify	7	tested	sd_verified::json::json_underscorify	json_differential
 src/libsystemd/sd-json/sd-json.c	json_variant_array_put_element	19	partial	sd_verified::json::Variant::new_array
 src/libsystemd/sd-json/sd-json.c	json_variant_conservative_formalize	9	not-started
 src/libsystemd/sd-json/sd-json.c	json_variant_copy	65	not-started
@@ -7843,29 +7843,29 @@ src/libsystemd/sd-json/sd-json.c	json_variant_size	25	not-started
 src/libsystemd/sd-json/sd-json.c	print_source	40	not-started
 src/libsystemd/sd-json/sd-json.c	sd_json_build	8	partial	sd_verified::json::Variant::build
 src/libsystemd/sd-json/sd-json.c	sd_json_buildv	1151	partial	sd_verified::json::Variant::build
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch	7	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_const_string	15	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_double	15	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_full	114	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_id128	16	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_int16	18	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_int32	18	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_int64	15	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_int8	18	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_intbool	13	not-started
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch	7	tested	sd_verified::json::dispatch	json_differential
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_const_string	15	partial	sd_verified::json::disp_string
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_double	15	partial	sd_verified::json::run_dispatcher
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_full	114	partial	sd_verified::json::dispatch
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_id128	16	tested	sd_verified::json::disp_id128	json_differential
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_int16	18	partial	sd_verified::json::disp_int16
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_int32	18	partial	sd_verified::json::disp_int32
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_int64	15	partial	sd_verified::json::disp_int64
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_int8	18	partial	sd_verified::json::disp_int8
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_intbool	13	tested	sd_verified::json::run_dispatcher	json_differential
 src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_signal	23	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_stdbool	13	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_string	18	not-started
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_stdbool	13	tested	sd_verified::json::run_dispatcher	json_differential
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_string	18	partial	sd_verified::json::disp_string
 src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_strv	33	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_tristate	13	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uid_gid	23	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uint16	18	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uint32	18	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uint64	22	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uint8	18	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_unsupported	3	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_variant	7	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_variant_noref	7	not-started
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_tristate	13	tested	sd_verified::json::run_dispatcher	json_differential
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uid_gid	23	partial	sd_verified::json::disp_uid_gid
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uint16	18	partial	sd_verified::json::disp_uint16
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uint32	18	partial	sd_verified::json::disp_uint32
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uint64	22	partial	sd_verified::json::disp_uint64
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_uint8	18	partial	sd_verified::json::disp_uint8
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_unsupported	3	tested	sd_verified::json::run_dispatcher	json_differential
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_variant	7	tested	sd_verified::json::run_dispatcher	json_differential
+src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_variant_noref	7	tested	sd_verified::json::run_dispatcher	json_differential
 src/libsystemd/sd-json/sd-json.c	sd_json_parse	8	partial	sd_verified::json::parse
 src/libsystemd/sd-json/sd-json.c	sd_json_parse_continue	8	not-started
 src/libsystemd/sd-json/sd-json.c	sd_json_parse_fd	29	not-started
