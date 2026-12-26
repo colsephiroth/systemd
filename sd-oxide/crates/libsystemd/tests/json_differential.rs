@@ -1134,6 +1134,290 @@ fn matches_upstream_on_variant_ops() {
     oracle.compare("json variant ops", &commands, &ours);
 }
 
+// `tools/oracle/json-oracle.c` runs the same build programs through v263's
+// variadic `sd_json_build()` (a `va_list` assembled with libffi) and prints
+// the formatted result; every difference fails.
+
+use sd_verified::json::BuildCmd;
+
+/// Raw hex (no leading `x`), for the inline payload of a build token.
+fn rawhex(b: &[u8]) -> String {
+    hex(b)[1..].to_owned()
+}
+
+/// Valid-UTF-8, NUL-free byte strings for keys, strings and strv items.
+const BWORDS: &[&[u8]] = &[b"a", b"", b"hi", b"name", b"\xc3\xa9", b"x/y", b"ZZ", b"k_1"];
+/// Distinct keys for an object (deduplicated by the generator).
+const BKEYS: &[&[u8]] = &[b"a", b"b", b"c", b"k1", b"k2", b"", b"x", b"\xc3\xa9"];
+
+fn rand_bytes(rng: &mut Rng) -> Vec<u8> {
+    let len = rng.below(10);
+    (0..len).map(|_| rng.next() as u8).collect()
+}
+
+/// Appends the commands and the oracle tokens for one complete value, so
+/// the program interprets to exactly one top-level value.
+fn gen_bval(rng: &mut Rng, depth: usize, cmds: &mut Vec<BuildCmd>, toks: &mut Vec<String>) {
+    let max = if depth == 0 { 13 } else { 15 };
+    match rng.below(max) {
+        0 => {
+            let i = *rng.pick::<i64>(&[&0, &1, &-1, &42, &i64::MAX, &i64::MIN, &-7]);
+            cmds.push(BuildCmd::Integer(i));
+            toks.push(format!("i:{i}"));
+        }
+        1 => {
+            let u = *rng.pick::<u64>(&[&0, &1, &42, &u64::MAX, &9223372036854775808]);
+            cmds.push(BuildCmd::Unsigned(u));
+            toks.push(format!("u:{u}"));
+        }
+        2 => {
+            let b = rng.chance(2);
+            cmds.push(BuildCmd::Boolean(b));
+            toks.push(format!("b:{}", u8::from(b)));
+        }
+        3 => {
+            cmds.push(BuildCmd::Null);
+            toks.push("nul".to_owned());
+        }
+        4 => {
+            if rng.chance(8) {
+                cmds.push(BuildCmd::String(None));
+                toks.push("s:-".to_owned());
+            } else {
+                let s = rng.pick(BWORDS).to_vec();
+                toks.push(format!("s:{}", rawhex(&s)));
+                cmds.push(BuildCmd::String(Some(s)));
+            }
+        }
+        5 => {
+            let bits = rng.next();
+            cmds.push(BuildCmd::Real(f64::from_bits(bits)));
+            toks.push(format!("r:{bits:016x}"));
+        }
+        6 => {
+            if rng.chance(8) {
+                cmds.push(BuildCmd::Variant(None));
+                toks.push("v:-".to_owned());
+            } else {
+                let mut t = Vec::new();
+                gen_plain(rng, 2, &mut t);
+                let v = json::parse(&t, 0).result.expect("plain text parses");
+                toks.push(format!("v:{}", rawhex(&t)));
+                cmds.push(BuildCmd::Variant(Some(v)));
+            }
+        }
+        7 => {
+            if rng.chance(8) {
+                cmds.push(BuildCmd::Literal(None));
+                toks.push("l:-".to_owned());
+            } else {
+                let mut t = Vec::new();
+                gen_plain(rng, 2, &mut t);
+                toks.push(format!("l:{}", rawhex(&t)));
+                cmds.push(BuildCmd::Literal(Some(t)));
+            }
+        }
+        8 => {
+            let n = rng.below(4);
+            let list: Vec<Vec<u8>> = (0..n).map(|_| rng.pick(BWORDS).to_vec()).collect();
+            let mut tk = format!("V:{n}");
+            for s in &list {
+                tk.push(':');
+                tk.push_str(&rawhex(s));
+            }
+            toks.push(tk);
+            cmds.push(BuildCmd::Strv(list));
+        }
+        9 => {
+            let b = rand_bytes(rng);
+            toks.push(format!("64:{}", rawhex(&b)));
+            cmds.push(BuildCmd::Base64(b));
+        }
+        10 => {
+            let b = rand_bytes(rng);
+            toks.push(format!("32:{}", rawhex(&b)));
+            cmds.push(BuildCmd::Base32hex(b));
+        }
+        11 => {
+            let b = rand_bytes(rng);
+            match rng.below(3) {
+                0 => {
+                    toks.push(format!("hx:{}", rawhex(&b)));
+                    cmds.push(BuildCmd::Hex(b));
+                }
+                1 => {
+                    toks.push(format!("oc:{}", rawhex(&b)));
+                    cmds.push(BuildCmd::Octescape(b));
+                }
+                _ => {
+                    toks.push(format!("ba:{}", rawhex(&b)));
+                    cmds.push(BuildCmd::ByteArray(b));
+                }
+            }
+        }
+        12 => {
+            let id: [u8; 16] = rng.bytes();
+            if rng.chance(2) {
+                toks.push(format!("id:{}", rawhex(&id)));
+                cmds.push(BuildCmd::Id128(id));
+            } else {
+                toks.push(format!("uu:{}", rawhex(&id)));
+                cmds.push(BuildCmd::Uuid(id));
+            }
+        }
+        13 => {
+            cmds.push(BuildCmd::ArrayBegin);
+            toks.push("[".to_owned());
+            let n = rng.below(4);
+            for _ in 0..n {
+                gen_bval(rng, depth.saturating_sub(1), cmds, toks);
+            }
+            cmds.push(BuildCmd::ArrayEnd);
+            toks.push("]".to_owned());
+        }
+        _ => {
+            cmds.push(BuildCmd::ObjectBegin);
+            toks.push("{".to_owned());
+            let n = rng.below(4);
+            let mut used: Vec<Vec<u8>> = Vec::new();
+            for _ in 0..n {
+                let key = rng.pick(BKEYS).to_vec();
+                if used.contains(&key) {
+                    continue;
+                }
+                used.push(key.clone());
+                if rng.chance(3) {
+                    let flag = rng.chance(2);
+                    toks.push(format!("c:{}:{}", u8::from(flag), rawhex(&key)));
+                    cmds.push(BuildCmd::PairCondition(flag, Some(key)));
+                } else {
+                    toks.push(format!("p:{}", rawhex(&key)));
+                    cmds.push(BuildCmd::Pair(Some(key)));
+                }
+                gen_bval(rng, depth.saturating_sub(1), cmds, toks);
+            }
+            cmds.push(BuildCmd::ObjectEnd);
+            toks.push("}".to_owned());
+        }
+    }
+}
+
+/// The oracle command line and our line for one build program.
+fn build_case(cmds: &[BuildCmd], toks: &[String]) -> (String, String) {
+    let mut command = String::from("build");
+    for t in toks {
+        command.push(' ');
+        command.push_str(t);
+    }
+    let line = op_line("build", Variant::build(cmds).map(|v| (0, v)));
+    (command, line)
+}
+
+/// The build programs and our matching lines: random well-formed values of
+/// the whole vocabulary, plus hand-written programs for each error branch.
+fn build_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+    let mut push = |cmds: &[BuildCmd], toks: &[String]| {
+        let (c, o) = build_case(cmds, toks);
+        commands.push(c);
+        ours.push(o);
+    };
+
+    // Random complete programs covering every ported command and nesting.
+    for _ in 0..12000 {
+        let mut cmds = Vec::new();
+        let mut toks = Vec::new();
+        gen_bval(rng, 3, &mut cmds, &mut toks);
+        push(&cmds, &toks);
+    }
+
+    // Error branches, one program each.
+    let s = |b: &[u8]| Some(b.to_vec());
+    // EINVAL: a command in the wrong place.
+    push(&[BuildCmd::ArrayEnd], &["]".to_owned()]);
+    push(&[BuildCmd::ObjectEnd], &["}".to_owned()]);
+    push(&[BuildCmd::ObjectBegin, BuildCmd::Integer(5), BuildCmd::ObjectEnd], &["{".to_owned(), "i:5".to_owned(), "}".to_owned()]);
+    push(&[BuildCmd::ObjectBegin, BuildCmd::Pair(s(b"a")), BuildCmd::ObjectEnd], &["{".to_owned(), "p:61".to_owned(), "}".to_owned()]);
+    push(&[BuildCmd::ObjectBegin, BuildCmd::ArrayEnd], &["{".to_owned(), "]".to_owned()]);
+    push(&[BuildCmd::ArrayBegin, BuildCmd::ObjectEnd], &["[".to_owned(), "}".to_owned()]);
+    push(&[BuildCmd::ArrayBegin, BuildCmd::Pair(s(b"a"))], &["[".to_owned(), "p:61".to_owned()]);
+    // ENOTUNIQ: a repeated key.
+    push(
+        &[BuildCmd::ObjectBegin, BuildCmd::Pair(s(b"a")), BuildCmd::Integer(1), BuildCmd::Pair(s(b"a")), BuildCmd::Integer(2), BuildCmd::ObjectEnd],
+        &["{".to_owned(), "p:61".to_owned(), "i:1".to_owned(), "p:61".to_owned(), "i:2".to_owned(), "}".to_owned()],
+    );
+    // EUCLEAN: invalid UTF-8 in a string and in a key.
+    push(&[BuildCmd::String(s(b"\xff"))], &["s:ff".to_owned()]);
+    push(&[BuildCmd::ObjectBegin, BuildCmd::Pair(s(b"\xff")), BuildCmd::Integer(1), BuildCmd::ObjectEnd], &["{".to_owned(), "p:ff".to_owned(), "i:1".to_owned(), "}".to_owned()]);
+    // EINVAL: a null key is a non-string key new_object rejects.
+    push(&[BuildCmd::ObjectBegin, BuildCmd::Pair(None), BuildCmd::Integer(1), BuildCmd::ObjectEnd], &["{".to_owned(), "p:-".to_owned(), "i:1".to_owned(), "}".to_owned()]);
+    // Literal parse errors: empty text (ENODATA) and an unterminated object.
+    push(&[BuildCmd::Literal(Some(Vec::new()))], &["l:".to_owned()]);
+    push(&[BuildCmd::Literal(s(b"{"))], &["l:7b".to_owned()]);
+    push(&[BuildCmd::Literal(s(b"[1,]"))], &["l:5b312c5d".to_owned()]);
+    // ELNRNG: a literal nested past the limit, and an array element at it.
+    let too_deep = gen_nested(b"[", b"]", json::DEPTH_MAX + 1);
+    push(&[BuildCmd::Literal(Some(too_deep.clone()))], &[format!("l:{}", rawhex(&too_deep))]);
+    let at_limit = gen_nested(b"[", b"]", json::DEPTH_MAX);
+    let deep_v = json::parse(&at_limit, 0).result.expect("depth-max parses");
+    push(
+        &[BuildCmd::ArrayBegin, BuildCmd::Variant(Some(deep_v)), BuildCmd::ArrayEnd],
+        &["[".to_owned(), format!("v:{}", rawhex(&at_limit)), "]".to_owned()],
+    );
+    // A false condition suppresses the key and its value; a true one keeps
+    // them. Both with a following real pair, to show the order.
+    push(
+        &[
+            BuildCmd::ObjectBegin,
+            BuildCmd::PairCondition(false, s(b"skip")),
+            BuildCmd::Integer(1),
+            BuildCmd::Pair(s(b"keep")),
+            BuildCmd::Integer(2),
+            BuildCmd::ObjectEnd,
+        ],
+        &["{".to_owned(), "c:0:736b6970".to_owned(), "i:1".to_owned(), "p:6b656570".to_owned(), "i:2".to_owned(), "}".to_owned()],
+    );
+    // A false condition suppressing a nested array value.
+    push(
+        &[
+            BuildCmd::ObjectBegin,
+            BuildCmd::PairCondition(false, s(b"a")),
+            BuildCmd::ArrayBegin,
+            BuildCmd::Integer(1),
+            BuildCmd::ArrayEnd,
+            BuildCmd::ObjectEnd,
+        ],
+        &["{".to_owned(), "c:0:61".to_owned(), "[".to_owned(), "i:1".to_owned(), "]".to_owned(), "}".to_owned()],
+    );
+
+    (commands, ours)
+}
+
+#[test]
+fn matches_upstream_on_build() {
+    let Some(oracle) = BusOracle::json_from_env(0) else { return };
+    let mut rng = Rng(oracle.seed ^ 0x0003_0a00);
+    let (commands, ours) = build_cases(&mut rng);
+    let starts = |p: &str| ours.iter().filter(|l| l.starts_with(p)).count();
+    let exact = |s: &str| ours.iter().filter(|l| l.as_str() == s).count();
+    let ok = starts("build r=0 ");
+    let einval = exact("build r=-22");
+    let euclean = exact("build r=-117");
+    let enotuniq = exact("build r=-76");
+    let enodata = exact("build r=-61");
+    let elnrng = exact("build r=-48");
+    eprintln!(
+        "json build: {} programs; {ok} built / {einval} EINVAL / {euclean} EUCLEAN / {enotuniq} ENOTUNIQ / \
+         {enodata} ENODATA / {elnrng} ELNRNG",
+        commands.len(),
+    );
+    assert!(ok > 0, "build corpus produced no value");
+    assert!(einval > 0 && euclean > 0 && enotuniq > 0, "build error corpus missed a branch");
+    assert!(enodata > 0 && elnrng > 0, "build error corpus missed ENODATA/ELNRNG");
+    oracle.compare("json build", &commands, &ours);
+}
+
 /// Whether two values are the same, but for the last bits of a real.
 fn same(a: &Variant, b: &Variant) -> bool {
     match (a, b) {

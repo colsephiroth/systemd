@@ -3906,6 +3906,614 @@ impl Variant {
     }
 }
 
+/// `SIZE_MAX`: the "suppress everything" sentinel of the builder's stack.
+pub const SIZE_MAX: usize = usize::MAX;
+
+/// What a builder stack frame expects next, following the `JsonStack`
+/// `expect` field of `sd_json_buildv()`.
+const EXPECT_TOPLEVEL: u8 = 0;
+
+const EXPECT_ARRAY_ELEMENT: u8 = 1;
+
+const EXPECT_OBJECT_KEY: u8 = 2;
+
+const EXPECT_OBJECT_VALUE: u8 = 3;
+
+const EXPECT_END: u8 = 4;
+
+/// One command of the build program handed to [`build`]. These are the
+/// `SD_JSON_BUILD_*` commands of `sd-json.h`, read from the `va_list` by
+/// `sd_json_buildv()` in upstream; here the whole program is a typed list,
+/// so no `va_list` is walked. A coherent subset of the vocabulary is
+/// modelled (issue #310, size M); the ones left out
+/// (`SD_JSON_BUILD_VARIANT_ARRAY`, `SD_JSON_BUILD_CALLBACK`, and the
+/// internal `_JSON_BUILD_*` extensions) are not here yet.
+///
+/// Where a payload is `Option`, `None` is the NULL pointer the C macro
+/// would pass: a NULL string or literal becomes a null value, a NULL key
+/// a null variant that [`Variant::new_object`] then rejects, exactly as
+/// `sd_json_variant_new_string(NULL)` does.
+#[verifier::external_derive]
+#[derive(Clone, Debug, PartialEq)]
+pub enum BuildCmd {
+    /// `SD_JSON_BUILD_LITERAL`: the text is parsed; `None` is a null value.
+    Literal(Option<Vec<u8>>),
+    /// `SD_JSON_BUILD_STRING`; `None` is `sd_json_variant_new_string(NULL)`.
+    String(Option<Vec<u8>>),
+    /// `SD_JSON_BUILD_INTEGER`.
+    Integer(i64),
+    /// `SD_JSON_BUILD_UNSIGNED`.
+    Unsigned(u64),
+    /// `SD_JSON_BUILD_REAL`.
+    Real(f64),
+    /// `SD_JSON_BUILD_BOOLEAN`.
+    Boolean(bool),
+    /// `SD_JSON_BUILD_NULL`.
+    Null,
+    /// `SD_JSON_BUILD_VARIANT`: an already-built value; `None` is null.
+    Variant(Option<Variant>),
+    /// `SD_JSON_BUILD_ARRAY_BEGIN`.
+    ArrayBegin,
+    /// `SD_JSON_BUILD_ARRAY_END`.
+    ArrayEnd,
+    /// `SD_JSON_BUILD_OBJECT_BEGIN`.
+    ObjectBegin,
+    /// `SD_JSON_BUILD_OBJECT_END`.
+    ObjectEnd,
+    /// `SD_JSON_BUILD_PAIR`: an object key, the value follows.
+    Pair(Option<Vec<u8>>),
+    /// `SD_JSON_BUILD_PAIR_CONDITION`: the key and its value are both
+    /// suppressed when the flag is false.
+    PairCondition(bool, Option<Vec<u8>>),
+    /// `SD_JSON_BUILD_STRV`: an array of strings.
+    Strv(Vec<Vec<u8>>),
+    /// `SD_JSON_BUILD_BASE64`.
+    Base64(Vec<u8>),
+    /// `SD_JSON_BUILD_BASE32HEX`.
+    Base32hex(Vec<u8>),
+    /// `SD_JSON_BUILD_HEX`.
+    Hex(Vec<u8>),
+    /// `SD_JSON_BUILD_OCTESCAPE`.
+    Octescape(Vec<u8>),
+    /// `SD_JSON_BUILD_BYTE_ARRAY`: an array of unsigned bytes.
+    ByteArray(Vec<u8>),
+    /// `SD_JSON_BUILD_ID128`.
+    Id128([u8; 16]),
+    /// `SD_JSON_BUILD_UUID`.
+    Uuid([u8; 16]),
+}
+
+/// One level of the builder's stack: what it expects next, the elements
+/// gathered so far, and how many still-to-come items to drop
+/// (`current->n_suppress`, with [`SIZE_MAX`] meaning all of them).
+struct BuildFrame {
+    expect: u8,
+    elements: Vec<Variant>,
+    n_suppress: usize,
+}
+
+/// The transition of a frame's `expect` once a value has been placed in
+/// it: at the top level nothing more is read, in an object a value is
+/// followed by the next key, and in an array by the next element.
+fn build_advance(expect: u8) -> (r: u8) {
+    if expect == EXPECT_TOPLEVEL {
+        EXPECT_END
+    } else if expect == EXPECT_OBJECT_VALUE {
+        EXPECT_OBJECT_KEY
+    } else {
+        expect
+    }
+}
+
+/// The common tail of each command (`sd_json_buildv()`'s loop bottom): a
+/// generated value `add` is placed in the current frame when it is not
+/// suppressing, and the suppress counter is lowered by the `n_subtract`
+/// items the command stands for (saturating, and left alone at
+/// [`SIZE_MAX`]).
+fn build_finish_item(current: BuildFrame, add: Option<Variant>, n_subtract: usize) -> (r: BuildFrame) {
+    let mut current = current;
+    if current.n_suppress == 0 {
+        if let Some(v) = add {
+            current.elements.push(v);
+        }
+    }
+    if current.n_suppress != SIZE_MAX {
+        if current.n_suppress <= n_subtract {
+            current.n_suppress = 0;
+        } else {
+            current.n_suppress = current.n_suppress - n_subtract;
+        }
+    }
+    current
+}
+
+/// Whether `expect` is a place a value may be put: the top level, an
+/// object value, or an array element.
+fn build_is_value_slot(expect: u8) -> (r: bool) {
+    expect == EXPECT_TOPLEVEL || expect == EXPECT_OBJECT_VALUE || expect == EXPECT_ARRAY_ELEMENT
+}
+
+impl Variant {
+    /// `sd_json_build()` / `sd_json_buildv()`: interpret a build program
+    /// into a value. Upstream reads a `va_list` of `SD_JSON_BUILD_*`
+    /// commands; here the program is the typed list `commands`, walked once
+    /// from the front. A stack of [`Frame`]s mirrors `JsonStack`: a value
+    /// command, a literal, a variant, a string, an array or an object is
+    /// placed in the current frame; `ARRAY_BEGIN`/`OBJECT_BEGIN` push a
+    /// frame and the matching `END` pops it and folds it into its parent
+    /// with [`Variant::new_array`] / [`Variant::new_object`];
+    /// `PAIR`/`PAIR_CONDITION` place a key, and a false condition suppresses
+    /// the key and the value that follows. Reading stops once a top-level
+    /// value is complete (the frame's `expect` reaches `END`), so any
+    /// trailing commands are ignored, as upstream ignores the rest of the
+    /// `va_list`. The errors are those of the constructors and the parser
+    /// it calls (`EINVAL` for a command in the wrong place, `EUCLEAN`,
+    /// `ENOTUNIQ`, `ELNRNG`, `ENODATA`, ...).
+    ///
+    /// A program that runs out before a top-level value is complete is
+    /// undefined in upstream (it would read past the `va_list`); here it is
+    /// `EINVAL`. Callers build complete programs.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_buildv partial
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_build partial
+    pub fn build(commands: &[BuildCmd]) -> (r: Result<Variant, i32>)
+        ensures
+            match r {
+                Ok(_) => true,
+                Err(e) => e == EINVAL || e == EUCLEAN || e == ENOTUNIQ || e == ELNRNG || e == ENODATA,
+            },
+    {
+        let mut stack: Vec<BuildFrame> = Vec::new();
+        stack.push(BuildFrame { expect: EXPECT_TOPLEVEL, elements: Vec::new(), n_suppress: 0 });
+        let mut pos: usize = 0;
+        loop
+            invariant
+                stack.len() >= 1,
+                pos <= commands.len(),
+            decreases commands.len() - pos,
+        {
+            let top_expect = stack[stack.len() - 1].expect;
+            if top_expect == EXPECT_END {
+                let mut top = match stack.pop() {
+                    Some(t) => t,
+                    None => return Err(EINVAL),
+                };
+                return match top.elements.pop() {
+                    Some(v) => Ok(v),
+                    None => Err(EINVAL),
+                };
+            }
+            if pos >= commands.len() {
+                return Err(EINVAL);
+            }
+            let cmd = commands[pos].clone();
+            pos = pos + 1;
+            match cmd {
+                BuildCmd::Integer(j) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_integer(j))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Unsigned(u) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_unsigned(u))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Real(d) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_real(d))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Boolean(b) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_boolean(b))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Null => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_null())
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::String(opt) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        match opt {
+                            Some(bytes) => match Variant::new_string(bytes) {
+                                Ok(v) => Some(v),
+                                Err(e) => return Err(e),
+                            },
+                            None => Some(Variant::new_null()),
+                        }
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Literal(opt) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    // The parse runs whether or not the item is suppressed:
+                    // upstream raises its errors even inside a suppressed
+                    // property.
+                    let add = match opt {
+                        Some(text) => match parse(text.as_slice(), 0).result {
+                            Ok(v) => Some(v),
+                            Err(e) => return Err(e),
+                        },
+                        None => Some(Variant::new_null()),
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Variant(opt) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    // The value is already built, so suppression only keeps
+                    // it from being placed (`finish_item`).
+                    let add = match opt {
+                        Some(v) => Some(v),
+                        None => Some(Variant::new_null()),
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Strv(list) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        match Variant::new_array_strv(list.as_slice()) {
+                            Ok(v) => Some(v),
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Base64(bytes) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_base64(bytes.as_slice()))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Base32hex(bytes) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_base32hex(bytes.as_slice()))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Hex(bytes) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_hex(bytes.as_slice()))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Octescape(bytes) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_octescape(bytes.as_slice()))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::ByteArray(bytes) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_array_bytes(bytes.as_slice()))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Id128(id) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_id128(&id))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::Uuid(id) => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        Some(Variant::new_uuid(&id))
+                    } else {
+                        None
+                    };
+                    current.expect = build_advance(current.expect);
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::ArrayBegin => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let parent_suppress = current.n_suppress;
+                    current.expect = build_advance(current.expect);
+                    stack.push(current);
+                    let child_suppress = if parent_suppress != 0 {
+                        SIZE_MAX
+                    } else {
+                        0
+                    };
+                    stack.push(BuildFrame { expect: EXPECT_ARRAY_ELEMENT, elements: Vec::new(), n_suppress: child_suppress });
+                },
+                BuildCmd::ObjectBegin => {
+                    if !build_is_value_slot(top_expect) {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let parent_suppress = current.n_suppress;
+                    current.expect = build_advance(current.expect);
+                    stack.push(current);
+                    let child_suppress = if parent_suppress != 0 {
+                        SIZE_MAX
+                    } else {
+                        0
+                    };
+                    stack.push(BuildFrame { expect: EXPECT_OBJECT_KEY, elements: Vec::new(), n_suppress: child_suppress });
+                },
+                BuildCmd::ArrayEnd => {
+                    if top_expect != EXPECT_ARRAY_ELEMENT {
+                        return Err(EINVAL);
+                    }
+                    let child = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if child.n_suppress == 0 {
+                        match Variant::new_array(child.elements) {
+                            Ok(v) => Some(v),
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    let parent = match stack.pop() {
+                        Some(p) => p,
+                        None => return Err(EINVAL),
+                    };
+                    let parent = build_finish_item(parent, add, 1);
+                    stack.push(parent);
+                },
+                BuildCmd::ObjectEnd => {
+                    if top_expect != EXPECT_OBJECT_KEY {
+                        return Err(EINVAL);
+                    }
+                    let child = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if child.n_suppress == 0 {
+                        match Variant::new_object(child.elements) {
+                            Ok(v) => Some(v),
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    let parent = match stack.pop() {
+                        Some(p) => p,
+                        None => return Err(EINVAL),
+                    };
+                    let parent = build_finish_item(parent, add, 1);
+                    stack.push(parent);
+                },
+                BuildCmd::Pair(opt) => {
+                    if top_expect != EXPECT_OBJECT_KEY {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if current.n_suppress == 0 {
+                        match opt {
+                            Some(name) => match Variant::new_string(name) {
+                                Ok(v) => Some(v),
+                                Err(e) => return Err(e),
+                            },
+                            None => Some(Variant::new_null()),
+                        }
+                    } else {
+                        None
+                    };
+                    current.expect = EXPECT_OBJECT_VALUE;
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+                BuildCmd::PairCondition(b, opt) => {
+                    if top_expect != EXPECT_OBJECT_KEY {
+                        return Err(EINVAL);
+                    }
+                    let mut current = match stack.pop() {
+                        Some(c) => c,
+                        None => return Err(EINVAL),
+                    };
+                    let add = if b && current.n_suppress == 0 {
+                        match opt {
+                            Some(name) => match Variant::new_string(name) {
+                                Ok(v) => Some(v),
+                                Err(e) => return Err(e),
+                            },
+                            None => Some(Variant::new_null()),
+                        }
+                    } else {
+                        None
+                    };
+                    if !b && current.n_suppress != SIZE_MAX {
+                        if current.n_suppress <= SIZE_MAX - 2 {
+                            current.n_suppress = current.n_suppress + 2;
+                        } else {
+                            current.n_suppress = SIZE_MAX;
+                        }
+                    }
+                    current.expect = EXPECT_OBJECT_VALUE;
+                    let current = build_finish_item(current, add, 1);
+                    stack.push(current);
+                },
+            }
+        }
+    }
+}
 
 } // verus!
 

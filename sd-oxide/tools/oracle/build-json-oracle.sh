@@ -7,6 +7,10 @@
 # compile_commands.json), which links the same library. The build must be
 # one without -Dsd-oxide=true and with -Dtests=true.
 #
+# libffi (found through pkg-config) is linked in: the "build" command drives
+# the variadic sd_json_build() through a va_list assembled with
+# ffi_prep_cif_var()/ffi_call().
+#
 #   tools/oracle/build-json-oracle.sh BUILD_DIR OUTPUT
 #
 # Nothing in BUILD_DIR is built or changed. The binary finds the library
@@ -48,10 +52,14 @@ PY
 dir=$(printf '%s\n' "$flags" | sed -n 1p)
 cflags=$(printf '%s\n' "$flags" | sed -n 2p)
 
+ffi_cflags=$(pkg-config --cflags libffi)
+ffi_libs=$(pkg-config --libs libffi)
+
 cd "$dir"
 # shellcheck disable=SC2086
-eval cc $cflags -c "$here/json-oracle.c" -o "$out.o"
-cc "$out.o" "-Wl,-rpath,$build/src/shared" "$build/$shared" -o "$out.new"
+eval cc $cflags $ffi_cflags -c "$here/json-oracle.c" -o "$out.o"
+# shellcheck disable=SC2086
+cc "$out.o" "-Wl,-rpath,$build/src/shared" "$build/$shared" $ffi_libs -o "$out.new"
 mv "$out.new" "$out"
 rm -f "$out.o"
 echo "$out"
