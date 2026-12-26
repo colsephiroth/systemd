@@ -23,6 +23,7 @@ pub mod hex;
 pub mod hmac;
 pub mod id128;
 pub mod json;
+pub mod json_stream;
 pub mod num;
 pub mod sha256;
 pub mod tz;
