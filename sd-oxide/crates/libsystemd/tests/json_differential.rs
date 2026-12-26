@@ -462,12 +462,16 @@ fn ctor_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
         let bits = rng.next();
         push(ctor_case(format!("new_real {bits:016x}"), Ok(Variant::new_real(f64::from_bits(bits)))));
     }
-    // new_hex and new_array_bytes over random byte strings, empty included.
-    for _ in 0..200 {
-        let len = rng.below(10);
+    // new_hex, new_array_bytes and the encoders over random byte strings,
+    // empty included, and every length modulo the group size.
+    for _ in 0..400 {
+        let len = rng.below(12);
         let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
         push(ctor_case(format!("new_hex {}", hex(&bytes)), Ok(Variant::new_hex(&bytes))));
         push(ctor_case(format!("new_array_bytes {}", hex(&bytes)), Ok(Variant::new_array_bytes(&bytes))));
+        push(ctor_case(format!("new_base64 {}", hex(&bytes)), Ok(Variant::new_base64(&bytes))));
+        push(ctor_case(format!("new_base32hex {}", hex(&bytes)), Ok(Variant::new_base32hex(&bytes))));
+        push(ctor_case(format!("new_octescape {}", hex(&bytes)), Ok(Variant::new_octescape(&bytes))));
     }
     // new_id128 and new_uuid over random 16-byte IDs.
     for _ in 0..100 {
@@ -487,6 +491,255 @@ fn ctor_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
             command.push_str(&hex(s));
         }
         push(ctor_case(command, Variant::new_array_strv(&list)));
+    }
+    (commands, ours)
+}
+
+/// The oracle's line for a decoder command (`unhex`/`unbase64`): parse the
+/// JSON text, run the decoder, print `r=N:` and the bytes in hex.
+fn decode_case(cmd: &str, jsontext: &[u8]) -> (String, String) {
+    let command = format!("{cmd} {}", hex(jsontext));
+    let line = match json::parse(jsontext, 0).result {
+        Err(e) => format!("{cmd} perr=-{e}"),
+        Ok(v) => {
+            let r = if cmd == "unhex" { v.unhex() } else { v.unbase64() };
+            match r {
+                Ok(data) => format!("{cmd} r=0:{}", &hex(&data)[1..]),
+                Err(e) => format!("{cmd} r=-{e}:"),
+            }
+        }
+    };
+    (command, line)
+}
+
+/// Builds the decoder commands (`unhex`, `unbase64`) over JSON strings of
+/// hex/base64 content with whitespace and stray bytes, and a few non-string
+/// values (which decode to `EINVAL`).
+fn decode_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+    // Fragments valid inside a JSON string (whitespace via escapes, since a
+    // raw control byte is refused by the parser).
+    let hexish: &[&str] =
+        &["0", "1", "9", "a", "f", "A", "F", " ", "\\t", "\\n", "\\r", "g", "z", "G", "=", "+", "x", "00", "deadBEEF", "012"];
+    let b64ish: &[&str] =
+        &["A", "Z", "a", "z", "0", "9", "+", "/", "-", "_", "=", " ", "\\t", "\\n", "\\r", ".", "*", "AB", "QUJD", "aGk", "Zm9vYmFy"];
+    // Non-string JSON values: a decoder returns EINVAL for each.
+    let nonstr: &[&[u8]] = &[b"42", b"null", b"true", b"false", b"[1,2]", b"{}", b"-7", b"3.5", b"18446744073709551615"];
+    for (cmd, pool) in [("unhex", hexish), ("unbase64", b64ish)] {
+        for t in nonstr {
+            let (c, o) = decode_case(cmd, t);
+            commands.push(c);
+            ours.push(o);
+        }
+        // The empty string, and random content.
+        let (c, o) = decode_case(cmd, b"\"\"");
+        commands.push(c);
+        ours.push(o);
+        for _ in 0..3000 {
+            let mut t = vec![b'"'];
+            for _ in 0..rng.below(12) {
+                t.extend_from_slice(rng.pick(pool).as_bytes());
+            }
+            t.push(b'"');
+            let (c, o) = decode_case(cmd, &t);
+            commands.push(c);
+            ours.push(o);
+        }
+    }
+    (commands, ours)
+}
+
+// --- The recursive variant operations (issue #308, L1.2, P1): depth via
+// new_array, equal, find, is_normalized, sort and normalize. Inputs come
+// from a real-free grammar so that upstream's and our stored reals — which
+// can differ in their last bits (`docs/upstream-issues.md`, entry 40) —
+// never decide a comparison. Reals are exercised instead by `new_real`.
+
+const PINTS: &[&str] = &["0", "1", "-1", "42", "-7", "255", "1000", "-9999", "123", "7", "2", "3", "9223372036854775807", "18446744073709551615"];
+const PWORDS: &[&str] = &["a", "b", "c", "k", "m", "z", "ab", "key", "", "hello", "x"];
+const PKEYS: &[&str] = &["a", "b", "c", "d", "k", "m", "z", "aa", "ab", "k0", "k1", "zz", "A", "B", "", "key"];
+
+/// A valid JSON text with no real in it: integers, strings, booleans, null,
+/// arrays and objects (whose keys are distinct, in random order).
+fn gen_plain(rng: &mut Rng, depth: usize, out: &mut Vec<u8>) {
+    let kind = if depth == 0 { rng.below(4) } else { rng.below(7) };
+    match kind {
+        0 => out.extend_from_slice(rng.pick(PINTS).as_bytes()),
+        1 => {
+            out.push(b'"');
+            out.extend_from_slice(rng.pick(PWORDS).as_bytes());
+            out.push(b'"');
+        }
+        2 => out.extend_from_slice(rng.pick(&["true", "false", "null"]).as_bytes()),
+        3 | 4 => {
+            out.push(b'[');
+            let n = rng.below(4);
+            for i in 0..n {
+                if i > 0 {
+                    out.push(b',');
+                }
+                gen_plain(rng, depth.saturating_sub(1), out);
+            }
+            out.push(b']');
+        }
+        _ => {
+            out.push(b'{');
+            let mut used: Vec<&str> = Vec::new();
+            let n = rng.below(5);
+            for _ in 0..n {
+                let k = rng.pick(PKEYS);
+                if used.contains(&k) {
+                    continue;
+                }
+                if !used.is_empty() {
+                    out.push(b',');
+                }
+                used.push(k);
+                out.push(b'"');
+                out.extend_from_slice(k.as_bytes());
+                out.push(b'"');
+                out.push(b':');
+                gen_plain(rng, depth.saturating_sub(1), out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// `n` nested arrays or `{"a":...}` objects around a scalar, to drive the
+/// depth check of `new_array`.
+fn gen_nested(open: &[u8], close: &[u8], n: usize) -> Vec<u8> {
+    let mut t = Vec::new();
+    for _ in 0..n {
+        t.extend_from_slice(open);
+    }
+    t.extend_from_slice(b"0");
+    for _ in 0..n {
+        t.extend_from_slice(close);
+    }
+    t
+}
+
+/// The commands and our lines for the recursive operations.
+fn tree_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+    // is_normalized, sort and normalize over single values.
+    for _ in 0..8000 {
+        let mut t = Vec::new();
+        gen_plain(rng, 4, &mut t);
+        let v = json::parse(&t, 0).result.expect("plain text parses");
+        commands.push(format!("norm {}", hex(&t)));
+        ours.push(format!("norm v={}", bit(v.is_normalized())));
+        commands.push(format!("sort {}", hex(&t)));
+        ours.push(match v.clone().sort() {
+            Ok((code, res)) => format!("sort r={code} {}", fmt0(&res)),
+            Err(e) => format!("sort r=-{e} {}", fmt0(&v)),
+        });
+    }
+    // new_array over parsed elements. The element texts are collected, the
+    // array built, and the status and formatted result compared.
+    let new_array_case = |texts: &[Vec<u8>]| -> (String, String) {
+        let mut command = format!("new_array {}", texts.len());
+        for t in texts {
+            command.push(' ');
+            command.push_str(&hex(t));
+        }
+        let mut elements: Vec<Variant> = Vec::new();
+        let mut ok = true;
+        for t in texts {
+            match json::parse(t, 0).result {
+                Ok(v) => elements.push(v),
+                Err(_) => ok = false,
+            }
+        }
+        let line = if !ok {
+            "new_array perr".to_owned()
+        } else {
+            match Variant::new_array(elements) {
+                Ok(v) => format!("new_array r=0 {}", fmt0(&v)),
+                Err(e) => format!("new_array r=-{e} "),
+            }
+        };
+        (command, line)
+    };
+    for _ in 0..3000 {
+        let count = rng.below(5);
+        let texts: Vec<Vec<u8>> = (0..count)
+            .map(|_| {
+                let mut t = Vec::new();
+                gen_plain(rng, 3, &mut t);
+                t
+            })
+            .collect();
+        let (c, o) = new_array_case(&texts);
+        commands.push(c);
+        ours.push(o);
+    }
+    // Elements at and just under the nesting limit: depth DEPTH_MAX is
+    // refused with ELNRNG, DEPTH_MAX-1 is accepted (giving an array of depth
+    // DEPTH_MAX). Deeper than DEPTH_MAX does not parse and is left out.
+    let dm = json::DEPTH_MAX;
+    for (open, close) in [(&b"["[..], &b"]"[..]), (&b"{\"a\":"[..], &b"}"[..])] {
+        for n in [dm - 1, dm] {
+            let deep = gen_nested(open, close, n);
+            let (c, o) = new_array_case(&[b"1".to_vec(), deep, b"\"x\"".to_vec()]);
+            commands.push(c);
+            ours.push(o);
+        }
+    }
+    // equal: every value against itself (always equal), against a copy with
+    // its top-level object keys reordered (still equal, since order does not
+    // matter), and against an independent value (usually not).
+    for _ in 0..5000 {
+        let mut a = Vec::new();
+        gen_plain(rng, 3, &mut a);
+        let va = json::parse(&a, 0).result.expect("parses");
+        let mut b = Vec::new();
+        gen_plain(rng, 3, &mut b);
+        let vb = json::parse(&b, 0).result.expect("parses");
+        // A reordering of a's top-level object keys, written back out.
+        let reordered = match va.clone().sort() {
+            Ok((_, s)) => json::format(&s, 0).unwrap(),
+            Err(_) => a.clone(),
+        };
+        for (x, vx, y, vy) in [(&a, &va, &a, &va), (&a, &va, &reordered, &json::parse(&reordered, 0).result.unwrap()), (&a, &va, &b, &vb)] {
+            commands.push(format!("equal {} {}", hex(x), hex(y)));
+            ours.push(format!("equal r={}", bit(vx.equal(vy))));
+        }
+    }
+    // find: look for a needle in an array that sometimes contains it.
+    for _ in 0..4000 {
+        let mut needle = Vec::new();
+        gen_plain(rng, 2, &mut needle);
+        let k = rng.below(4);
+        let mut elems: Vec<Vec<u8>> = (0..k)
+            .map(|_| {
+                let mut t = Vec::new();
+                gen_plain(rng, 2, &mut t);
+                t
+            })
+            .collect();
+        if rng.chance(2) {
+            let pos = rng.below(elems.len() + 1);
+            elems.insert(pos, needle.clone());
+        }
+        let mut hay = vec![b'['];
+        for (i, e) in elems.iter().enumerate() {
+            if i > 0 {
+                hay.push(b',');
+            }
+            hay.extend_from_slice(e);
+        }
+        hay.push(b']');
+        let vhay = json::parse(&hay, 0).result.expect("parses");
+        let vneedle = json::parse(&needle, 0).result.expect("parses");
+        commands.push(format!("find {} {}", hex(&hay), hex(&needle)));
+        ours.push(match vhay.find(&vneedle) {
+            Some(w) => format!("find 1 {}", fmt0(w)),
+            None => "find 0 ".to_owned(),
+        });
     }
     (commands, ours)
 }
@@ -548,22 +801,60 @@ fn matches_upstream_on_variant_object() {
     let mut rng = Rng(oracle.seed ^ 0x308);
     let (mut commands, mut ours) = ctor_cases(&mut rng);
     let (acc_commands, acc_ours) = acc_cases(&mut rng);
+    let (dec_commands, dec_ours) = decode_cases(&mut rng);
     let ctors = commands.len();
     commands.extend(acc_commands);
     ours.extend(acc_ours);
+    let accs = commands.len() - ctors;
+    commands.extend(dec_commands);
+    ours.extend(dec_ours);
     let errs = ours.iter().filter(|l| l.contains(" r=-")).count();
     let euclean = ours.iter().filter(|l| l.ends_with("r=-117") || l.contains("strv=-117")).count();
     let strv_ok = ours.iter().filter(|l| l.contains(" strv=0:")).count();
+    let decodes = commands.len() - ctors - accs;
+    let dec_ok = ours.iter().filter(|l| (l.starts_with("unhex r=0:") || l.starts_with("unbase64 r=0:")) && l.len() > 10).count();
+    let epipe = ours.iter().filter(|l| l.ends_with("r=-32:")).count();
+    let etoolong = ours.iter().filter(|l| l.ends_with("r=-36:")).count();
     eprintln!(
-        "json variant: {} cases ({ctors} constructors, {} accessors), {errs} errors, {euclean} EUCLEAN, {strv_ok} with a string list",
+        "json variant: {} cases ({ctors} constructors, {accs} accessors, {decodes} decoders), {errs} errors, {euclean} EUCLEAN, \
+         {strv_ok} with a string list; decoders: {dec_ok} non-empty, {epipe} EPIPE, {etoolong} ENAMETOOLONG",
         commands.len(),
-        commands.len() - ctors
     );
     // The corpus must exercise the interesting branches.
     assert!(euclean > 0, "no new_array_strv with invalid UTF-8");
     assert!(strv_ok > 0, "no array of strings");
     assert!(errs > 0, "no error case");
+    assert!(dec_ok > 0, "no decoder produced bytes");
+    assert!(epipe > 0, "no decoder hit EPIPE");
+    assert!(etoolong > 0, "no unbase64 hit ENAMETOOLONG");
     oracle.compare("json variant object", &commands, &ours);
+}
+
+#[test]
+fn matches_upstream_on_tree_ops() {
+    let Some(oracle) = BusOracle::json_from_env(0) else { return };
+    let mut rng = Rng(oracle.seed ^ 0x0003_080a);
+    let (commands, ours) = tree_cases(&mut rng);
+    let norm_yes = ours.iter().filter(|l| l.as_str() == "norm v=1").count();
+    let norm_no = ours.iter().filter(|l| l.as_str() == "norm v=0").count();
+    let sorted_now = ours.iter().filter(|l| l.starts_with("sort r=1 ")).count();
+    let arr_ok = ours.iter().filter(|l| l.starts_with("new_array r=0 ")).count();
+    let arr_deep = ours.iter().filter(|l| l.starts_with("new_array r=-48 ")).count();
+    let eq_yes = ours.iter().filter(|l| l.as_str() == "equal r=1").count();
+    let eq_no = ours.iter().filter(|l| l.as_str() == "equal r=0").count();
+    let found = ours.iter().filter(|l| l.starts_with("find 1 ")).count();
+    let not_found = ours.iter().filter(|l| l.as_str() == "find 0 ").count();
+    eprintln!(
+        "json tree ops: {} cases; is_normalized {norm_yes} yes / {norm_no} no; sort reordered {sorted_now}; \
+         new_array {arr_ok} built, {arr_deep} too deep; equal {eq_yes} yes / {eq_no} no; find {found} hit / {not_found} miss",
+        commands.len(),
+    );
+    assert!(norm_yes > 0 && norm_no > 0, "is_normalized corpus one-sided");
+    assert!(sorted_now > 0, "no object was reordered by sort");
+    assert!(arr_ok > 0 && arr_deep > 0, "new_array did not cover both outcomes");
+    assert!(eq_yes > 0 && eq_no > 0, "equal corpus one-sided");
+    assert!(found > 0 && not_found > 0, "find did not cover both outcomes");
+    oracle.compare("json tree ops", &commands, &ours);
 }
 
 /// Whether two values are the same, but for the last bits of a real.
