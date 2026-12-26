@@ -17,6 +17,7 @@
 mod common;
 use common::{hex, BusOracle, Rng};
 use sd_verified::json::{self, JsonType, Variant};
+use sd_verified::json_stream;
 
 /// The flags the oracle formats with, in its order. The three with
 /// `FORMAT_COLOR` compare the exact ANSI colour sequences; the oracle runs
@@ -2071,6 +2072,191 @@ fn matches_upstream_on_dashify() {
     let (commands, ours) = dash_cases(&mut rng);
     eprintln!("json dashify/underscorify: {} cases", commands.len());
     oracle.compare("json dashify/underscorify", &commands, &ours);
+}
+
+// `tools/oracle/json-oracle.c` drives a real v263 `JsonStream` on byte
+// buffers (through a memfd, no socket, no event loop) for the pure framing
+// core ported in `sd_verified::json_stream` (L1.8, issue #314): `framein`
+// cuts a buffer into messages at the delimiter, `frameout` turns a value
+// into the bytes the stream would send.
+
+/// `len:hexdigits` of some bytes, as the oracle prints a message and the
+/// leftover (empty is `0:`).
+fn lenhex(b: &[u8]) -> String {
+    if b.is_empty() {
+        "0:".to_owned()
+    } else {
+        format!("{}:{}", b.len(), &hex(b)[1..])
+    }
+}
+
+/// The delimiter as a command argument: `-` for the single-NUL (varlink)
+/// delimiter (the empty slice), otherwise `x` and hex.
+fn delim_arg(delim: &[u8]) -> String {
+    if delim.is_empty() {
+        "-".to_owned()
+    } else {
+        hex(delim)
+    }
+}
+
+/// Our line for a `framein DELIM BUFFER` command, matching the oracle.
+fn framein_line(delim: &[u8], buf: &[u8]) -> (String, String) {
+    let framed = json_stream::cut_messages(buf, delim);
+    let mut term = 0i32;
+    let mut nok = 0usize;
+    let mut msgs = String::new();
+    for m in &framed.messages {
+        match m {
+            Ok(v) => {
+                nok += 1;
+                let t = json::format(v, 0).unwrap();
+                msgs.push(' ');
+                msgs.push_str(&lenhex(&t));
+            }
+            // At most one, always last: the parse that stopped the cutting.
+            Err(code) => term = -code,
+        }
+    }
+    let command = format!("framein {} {}", delim_arg(delim), hex(buf));
+    let ours = format!("framein r={term} n={nok}{msgs} leftover={}", lenhex(&framed.leftover));
+    (command, ours)
+}
+
+/// Our line for a `frameout DELIM TEXT` command, matching the oracle.
+fn frameout_line(delim: &[u8], text: &[u8]) -> (String, String) {
+    let command = format!("frameout {} {}", delim_arg(delim), hex(text));
+    let ours = match json::parse(text, 0).result {
+        Err(code) => format!("frameout parse=-{code}"),
+        Ok(v) => match json_stream::serialize_message(&v, delim, 16 * 1024 * 1024) {
+            Ok(wire) => format!("frameout r=0 wire={}", lenhex(&wire)),
+            Err(code) => format!("frameout r=-{code} wire=0:"),
+        },
+    };
+    (command, ours)
+}
+
+/// Message bodies placed between delimiters: valid objects, values that are
+/// not objects (`PARSE_MUST_BE_OBJECT` fails), the empty body (`ENODATA`),
+/// and truncated objects. None contains a byte of any delimiter below.
+const FRAME_BODIES: &[&[u8]] = &[
+    b"{}",
+    b"{\"a\":1}",
+    b"{\"b\":true,\"c\":[1,2,3]}",
+    b"{\"n\":null}",
+    b"{\"s\":\"hi\"}",
+    b"{\"u\":123456789}",
+    b"{\"nested\":{\"d\":[{}]}}",
+    b"  {\"ws\":2}  ",
+    b"[1,2]",
+    b"5",
+    b"\"x\"",
+    b"true",
+    b"null",
+    b"",
+    b"{bad",
+    b"{\"k\":1",
+];
+
+/// Framing delimiters: the empty slice is the single-NUL (varlink)
+/// delimiter; the rest are C strings with no NUL and no byte that appears
+/// in a body above.
+const FRAME_DELIMS: &[&[u8]] = &[b"", b"\n", b"\r\n", b";", b"!!", b"\t", b"END"];
+
+fn framing_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+    let mut push = |c: String, o: String| {
+        commands.push(c);
+        ours.push(o);
+    };
+
+    // Random framein: a run of bodies joined by a delimiter, sometimes with
+    // a trailing delimiter, sometimes with trailing partial bytes.
+    for _ in 0..3000 {
+        let delim = FRAME_DELIMS[rng.below(FRAME_DELIMS.len())];
+        let sep: &[u8] = if delim.is_empty() { b"\0" } else { delim };
+        let k = rng.below(5);
+        let mut buf = Vec::new();
+        for i in 0..k {
+            if i > 0 {
+                buf.extend_from_slice(sep);
+            }
+            buf.extend_from_slice(FRAME_BODIES[rng.below(FRAME_BODIES.len())]);
+        }
+        if k > 0 && rng.chance(2) {
+            buf.extend_from_slice(sep);
+        }
+        if rng.chance(3) {
+            buf.extend_from_slice(FRAME_BODIES[rng.below(FRAME_BODIES.len())]);
+        }
+        let (c, o) = framein_line(delim, &buf);
+        push(c, o);
+    }
+
+    // Random frameout: a generated value with a random delimiter.
+    for _ in 0..3000 {
+        let delim = FRAME_DELIMS[rng.below(FRAME_DELIMS.len())];
+        let mut text = Vec::new();
+        gen_value(rng, 2, &mut text);
+        let (c, o) = frameout_line(delim, &text);
+        push(c, o);
+    }
+
+    // Hand-written framein cases, one per behaviour.
+    let fi = |buf: &[u8], delim: &[u8]| framein_line(delim, buf);
+    // Two varlink messages and a partial third.
+    push_pair(&mut commands, &mut ours, fi(b"{\"a\":1}\0{\"b\":2}\0{\"c\"", b""));
+    // CRLF, a good message then a non-object: EINVAL stops the cut.
+    push_pair(&mut commands, &mut ours, fi(b"{}\r\n[1,2]\r\n{}\r\n", b"\r\n"));
+    // Empty message between delimiters: ENODATA stops the cut.
+    push_pair(&mut commands, &mut ours, fi(b"\0", b""));
+    push_pair(&mut commands, &mut ours, fi(b"{}\0\0{}\0", b""));
+    // Empty buffer; a lone complete message; no delimiter at all.
+    push_pair(&mut commands, &mut ours, fi(b"", b""));
+    push_pair(&mut commands, &mut ours, fi(b"{\"x\":1}\0", b""));
+    push_pair(&mut commands, &mut ours, fi(b"{\"only\":true}", b""));
+    // Multi-byte delimiter straddles are found; trailing partial is leftover.
+    push_pair(&mut commands, &mut ours, fi(b"{}ENDtrailing", b"END"));
+    push_pair(&mut commands, &mut ours, fi(b"{}!!{}!!", b"!!"));
+    // Truncated object as the only (incomplete, un-delimited) content.
+    push_pair(&mut commands, &mut ours, fi(b"{\"k\":1", b""));
+
+    // Hand-written frameout cases.
+    let fo = frameout_line;
+    push_pair(&mut commands, &mut ours, fo(b"", b"{\"a\":1}"));
+    push_pair(&mut commands, &mut ours, fo(b"\r\n", b"{}"));
+    push_pair(&mut commands, &mut ours, fo(b"", b"[1,2,3]"));
+    push_pair(&mut commands, &mut ours, fo(b"", b"\"hello\""));
+    push_pair(&mut commands, &mut ours, fo(b";", b"42"));
+    push_pair(&mut commands, &mut ours, fo(b"", b"null"));
+    push_pair(&mut commands, &mut ours, fo(b"\n", b"{\"nested\":{\"a\":[1,{\"b\":2}]}}"));
+    push_pair(&mut commands, &mut ours, fo(b"", b"not json"));
+
+    (commands, ours)
+}
+
+fn push_pair(commands: &mut Vec<String>, ours: &mut Vec<String>, pair: (String, String)) {
+    commands.push(pair.0);
+    ours.push(pair.1);
+}
+
+#[test]
+fn matches_upstream_on_framing() {
+    let Some(oracle) = BusOracle::json_from_env(0) else { return };
+    let mut rng = Rng(oracle.seed ^ 0x0003_0b1a);
+    let (commands, ours) = framing_cases(&mut rng);
+    // The corpus must reach each framing outcome.
+    let clean = ours.iter().filter(|l| l.starts_with("framein r=0 ") && !l.contains("n=0 ")).count();
+    let errored = ours.iter().filter(|l| l.starts_with("framein r=-")).count();
+    let leftover = ours.iter().filter(|l| l.starts_with("framein ") && !l.ends_with("leftover=0:")).count();
+    let wired = ours.iter().filter(|l| l.starts_with("frameout r=0 ")).count();
+    eprintln!(
+        "json framing: {} cases; {clean} with messages / {errored} stopped by a parse error / {leftover} with leftover / {wired} serialized",
+        commands.len(),
+    );
+    assert!(clean > 0 && errored > 0 && leftover > 0 && wired > 0, "framing corpus missed a branch");
+    oracle.compare("json framing", &commands, &ours);
 }
 
 /// Whether two values are the same, but for the last bits of a real.

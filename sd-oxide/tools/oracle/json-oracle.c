@@ -93,6 +93,31 @@
  *   append_nodup V ELEM            sd_json_variant_append_array_nodup()
  *   appendb V ELEM                 sd_json_variant_append_arrayb()
  *   filter V N K1..KN              sd_json_variant_filter(), N keys to remove
+ *
+ * The json-stream framing commands (L1.8, issue #314) drive a real
+ * JsonStream on a byte buffer, with no socket or event loop:
+ *
+ *   framein DELIM BUFFER   Feed BUFFER into a JsonStream through a memfd
+ *                          (read()/json_stream_parse() loop) with the
+ *                          framing delimiter DELIM, and print the cut
+ *                          messages and the leftover:
+ *                            framein r=<term> n=<k> <m1> .. <mk> leftover=<len>:<hex>
+ *                          <term> is 0 on a clean cut or the negative errno
+ *                          of the parse that stopped it; <k> the number of
+ *                          complete messages; each <mi> the message
+ *                          formatted with flags 0 as "<len>:<hex>"; the
+ *                          leftover is the bytes after the last delimiter
+ *                          (empty after a parse error).
+ *
+ *   frameout DELIM TEXT    Parse TEXT (flags 0) into a variant, enqueue it
+ *                          on a JsonStream with delimiter DELIM, and print
+ *                          the bytes json_stream_write() would send:
+ *                            frameout r=<r> wire=<len>:<hex>
+ *                          or "frameout parse=<r>" if TEXT does not parse.
+ *
+ * DELIM is "x" and hex of the delimiter's bytes (a C string, no NUL), or
+ * "-" for the default single-NUL (varlink) delimiter. BUFFER and TEXT are
+ * "x" and hex.
  */
 
 #include <errno.h>
@@ -101,11 +126,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
+#include <unistd.h>
 
 #include "sd-id128.h"
 #include "sd-json.h"
 
+#include "json-stream.h"
 #include "json-util.h"
 #include "log.h"
 #include "log-assert-critical.h"
@@ -1258,6 +1286,156 @@ static void do_dashify(const char *cmd, const char *a) {
         free(s);
 }
 
+/* The consumer hooks JsonStream asserts on at construction. The framing
+ * commands never reach a code path that calls them, but they must be
+ * non-NULL. */
+static JsonStreamPhase ora_phase(void *userdata) {
+        return JSON_STREAM_PHASE_READING;
+}
+static int ora_dispatch(void *userdata) {
+        return 0;
+}
+
+/* framein DELIM BUFFER: feed BUFFER into a real JsonStream via a memfd and
+ * cut it into messages, printing them and the leftover. */
+static void do_framein(const char *delim_arg, const char *buf_arg) {
+        char *delim = arg_bytes(delim_arg);   /* NULL for "-" (varlink) */
+        size_t buf_n = 0;
+        char *buf = arg_bytes_n(buf_arg, &buf_n);
+        if (!buf) {
+                buf = calloc(1, 1);
+                if (!buf)
+                        exit(3);
+                buf_n = 0;
+        }
+
+        int fd = memfd_create("framein", MFD_CLOEXEC);
+        if (fd < 0)
+                exit(3);
+        for (size_t off = 0; off < buf_n; ) {
+                ssize_t w = write(fd, buf + off, buf_n - off);
+                if (w < 0)
+                        exit(3);
+                off += (size_t) w;
+        }
+        if (lseek(fd, 0, SEEK_SET) < 0)
+                exit(3);
+
+        JsonStream s;
+        JsonStreamParams params = {
+                .delimiter = delim,
+                .phase = ora_phase,
+                .dispatch = ora_dispatch,
+        };
+        if (json_stream_init(&s, &params) < 0)
+                exit(3);
+        /* Same memfd for input and output: we only read. */
+        if (json_stream_attach_fds(&s, fd, fd) < 0)
+                exit(3);
+
+        char *msgbuf = NULL;
+        size_t msglen = 0;
+        FILE *ms = open_memstream(&msgbuf, &msglen);
+        if (!ms)
+                exit(3);
+
+        int term = 0;
+        size_t nok = 0;
+        for (;;) {
+                int r = json_stream_read(&s);
+                if (r < 0) {
+                        term = r;
+                        break;
+                }
+
+                for (;;) {
+                        sd_json_variant *v = NULL;
+                        int pr = json_stream_parse(&s, &v);
+                        if (pr < 0) {
+                                term = pr;
+                                sd_json_variant_unref(v);
+                                goto done;
+                        }
+                        if (pr == 0) {
+                                sd_json_variant_unref(v);
+                                break;
+                        }
+
+                        nok++;
+                        fputc(' ', ms);
+                        char *t = NULL;
+                        int k = sd_json_variant_format(v, 0, &t);
+                        fprintf(ms, "%d:", k);
+                        for (int j = 0; j < k && k >= 0; j++)
+                                fprintf(ms, "%02x", (unsigned char) t[j]);
+                        free(t);
+                        sd_json_variant_unref(v);
+                }
+
+                if (s.flags & JSON_STREAM_READ_DISCONNECTED)
+                        break;
+                if (r == 0)
+                        break;
+        }
+done:
+        fclose(ms);
+
+        printf("framein r=%d n=%zu%s leftover=", term, nok, msgbuf ?: "");
+        if (term == 0) {
+                printf("%zu:", s.input_buffer_size);
+                for (size_t j = 0; j < s.input_buffer_size; j++)
+                        printf("%02x", (unsigned char) s.input_buffer[s.input_buffer_index + j]);
+        } else
+                printf("0:");
+        putchar('\n');
+
+        json_stream_done(&s);   /* closes fd */
+        free(msgbuf);
+        free(delim);
+        free(buf);
+}
+
+/* frameout DELIM TEXT: enqueue the parsed TEXT on a JsonStream and print
+ * the bytes json_stream_write() would send. */
+static void do_frameout(const char *delim_arg, const char *text_arg) {
+        char *delim = arg_bytes(delim_arg);   /* NULL for "-" (varlink) */
+        char *text = arg_bytes(text_arg);
+
+        sd_json_variant *m = NULL;
+        int r = sd_json_parse(text, 0, &m, NULL, NULL);
+        if (r < 0) {
+                printf("frameout parse=%d\n", r);
+                sd_json_variant_unref(m);
+                free(delim);
+                free(text);
+                return;
+        }
+
+        JsonStream s;
+        JsonStreamParams params = {
+                .delimiter = delim,
+                .phase = ora_phase,
+                .dispatch = ora_dispatch,
+        };
+        if (json_stream_init(&s, &params) < 0)
+                exit(3);
+
+        r = json_stream_enqueue(&s, m);
+        printf("frameout r=%d wire=", r);
+        if (r >= 0) {
+                printf("%zu:", s.output_buffer_size);
+                for (size_t j = 0; j < s.output_buffer_size; j++)
+                        printf("%02x", (unsigned char) s.output_buffer[s.output_buffer_index + j]);
+        } else
+                printf("0:");
+        putchar('\n');
+
+        json_stream_done(&s);
+        sd_json_variant_unref(m);
+        free(delim);
+        free(text);
+}
+
 int main(void) {
         char *line = NULL;
         size_t cap = 0;
@@ -1322,6 +1500,10 @@ int main(void) {
                         do_dispatch(argv, argc);
                 else if ((strcmp(argv[0], "dashify") == 0 || strcmp(argv[0], "underscorify") == 0) && argc >= 2)
                         do_dashify(argv[0], argv[1]);
+                else if (strcmp(argv[0], "framein") == 0 && argc >= 3)
+                        do_framein(argv[1], argv[2]);
+                else if (strcmp(argv[0], "frameout") == 0 && argc >= 3)
+                        do_frameout(argv[1], argv[2]);
                 else {
                         fprintf(stderr, "unknown command %s\n", argv[0]);
                         return 2;

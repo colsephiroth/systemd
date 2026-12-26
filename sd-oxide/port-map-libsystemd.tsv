@@ -4487,7 +4487,7 @@ src/libsystemd/sd-json/json-stream.c	json_stream_close_input_fds	6	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_connect_address	27	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_connect_fd_pair	15	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_current_phase	4	not-started
-src/libsystemd/sd-json/json-stream.c	json_stream_delimiter_size	3	not-started
+src/libsystemd/sd-json/json-stream.c	json_stream_delimiter_size	3	tested	sd_verified::json_stream::delimiter_size	json_differential
 src/libsystemd/sd-json/json-stream.c	json_stream_deserialize	105	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_deserialize_buffer	23	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_deserialize_fd	18	not-started
@@ -4498,7 +4498,7 @@ src/libsystemd/sd-json/json-stream.c	json_stream_done	5	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_enqueue_full	16	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_flags_set	5	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_flush	27	not-started
-src/libsystemd/sd-json/json-stream.c	json_stream_format_json	56	not-started
+src/libsystemd/sd-json/json-stream.c	json_stream_format_json	56	partial	sd_verified::json_stream::serialize_message
 src/libsystemd/sd-json/json-stream.c	json_stream_format_queue	30	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_free_input_buffer	5	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_get_description	4	not-started
@@ -4515,7 +4515,7 @@ src/libsystemd/sd-json/json-stream.c	json_stream_io_callback	9	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_mark_activity	5	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_mark_read_started	5	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_now	6	not-started
-src/libsystemd/sd-json/json-stream.c	json_stream_parse	44	not-started
+src/libsystemd/sd-json/json-stream.c	json_stream_parse	44	partial	sd_verified::json_stream::cut_messages
 src/libsystemd/sd-json/json-stream.c	json_stream_peek_input_fd	6	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_peek_message_boundary	25	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_prepare_callback	18	not-started
@@ -4541,7 +4541,7 @@ src/libsystemd/sd-json/json-stream.c	json_stream_time_callback	9	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_verify_unix_socket	24	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_wait	37	not-started
 src/libsystemd/sd-json/json-stream.c	json_stream_write	58	not-started
-src/libsystemd/sd-json/json-stream.c	phase_is_reading	7	not-started
+src/libsystemd/sd-json/json-stream.c	phase_is_reading	7	ported	sd_verified::json_stream::phase_is_reading
 src/libsystemd/sd-json/json-stream.h	json_stream_description	3	not-started
 src/libsystemd/sd-json/json-stream.h	json_stream_enqueue	3	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_access_mode	29	not-started
