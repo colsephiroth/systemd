@@ -18,11 +18,18 @@
 //! hands out the bytes, which are what the wire carries: 16-byte header,
 //! the header fields padded to 8 bytes, then the body.
 //!
-//! The bytes are native-endian (little-endian here, as upstream uses
-//! `BUS_NATIVE_ENDIAN` for a message it builds). The body of a message
-//! this builds has one contiguous run of bytes; upstream keeps it in
-//! parts with zero-fill padding parts, but `bus_message_get_blob()`
-//! concatenates them to the same bytes.
+//! The byte order is the builder's `big` flag: little-endian as upstream's
+//! `BUS_NATIVE_ENDIAN` on a little-endian host, or big-endian (header byte
+//! `B`, every integer, length and the padding they imply laid out
+//! big-endian). Upstream's append path only ever marshals native-endian (a
+//! big-endian message is produced by `bus_message_remarshal()` or received
+//! off the wire), so a big-endian build has no native counterpart to
+//! compare its bytes against; the reader of [`crate::bus_message`] reads
+//! back what `big` wrote, with the matching `big` (the round-trip lemmas
+//! `bus_wire::lemma_u*_round_trip`). The body of a message this builds has
+//! one contiguous run of bytes; upstream keeps it in parts with zero-fill
+//! padding parts, but `bus_message_get_blob()` concatenates them to the
+//! same bytes.
 //!
 //! The code sits in `verus!` and is checked by [Verus]. Verus proves, for
 //! every sequence of calls:
@@ -38,9 +45,12 @@
 //!
 //! What follows v263 and not the D-Bus specification is the same as for the
 //! reader; see [`crate::bus_message`]. This builder is partial: it writes
-//! native-endian messages without file descriptors; the errno-formatting
-//! constructors, `bus_message_remarshal()`, the file-descriptor type and
-//! the memfd and iovec array paths are not here.
+//! messages without file descriptors. The errno- and error-formatting
+//! constructors are modelled with the error name and the already-formatted
+//! message as arguments (upstream's `sd_bus_error_set*` does the `printf`
+//! formatting and the errno-to-name translation, both outside
+//! `bus-message.c`). `bus_message_remarshal()`, the file-descriptor type
+//! and the memfd and iovec array paths are not here.
 //!
 //! To check: `tools/verus.sh`.
 //!
@@ -70,7 +80,7 @@
 
 use sd_verified::bus_names::{interface_name_is_valid, member_name_is_valid, object_path_is_valid, service_name_is_valid};
 use sd_verified::bus_signature::{alignment, is_pair, is_single, is_valid, size};
-use sd_verified::bus_wire::{align_to, pad_to, push_u16, push_u32, push_u64};
+use sd_verified::bus_wire::{align_to, pad_to, push_u16, push_u32, push_u64, set_u32};
 #[cfg(verus_keep_ghost)]
 use sd_verified::bus_wire::is_align;
 use sd_verified::bytes::{append, range_eq, to_vec};
@@ -150,6 +160,9 @@ pub struct Builder {
     pub kind: u8,
     pub flags: u8,
     pub version: u8,
+    /// The byte order of the integers and lengths on the wire: big-endian
+    /// (header byte `B`) if set, else little-endian (`l`).
+    pub big: bool,
     /// The serial, set at [`Builder::seal`].
     pub serial: u32,
     /// The header fields, 8-byte aligned field by field; without the
@@ -176,19 +189,21 @@ impl Builder {
                 <= self.body.len() && self.cont[i].element_start <= self.body.len())
     }
 
-    /// `sd_bus_message_new()`: an empty message of this type, little
-    /// endian, version 1, with the top-level container open.
+    /// `sd_bus_message_new()`: an empty message of this type, version 1,
+    /// with the top-level container open. `big` is its byte order
+    /// (upstream always `BUS_NATIVE_ENDIAN`, little-endian here).
     // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new partial
-    fn new(kind: u8, flags: u8) -> (r: Builder)
+    fn new(kind: u8, flags: u8, big: bool) -> (r: Builder)
         ensures
             r.wf(),
             r.cont.len() == 1,
             r.kind == kind,
+            r.big == big,
             !r.sealed,
     {
         let mut cont = Vec::new();
         cont.push(BuildContainer { enclosing: 0, signature: Vec::new(), index: 0, array_at: 0, element_start: 0 });
-        Builder { kind, flags, version: 1, serial: 0, fields: Vec::new(), body: Vec::new(), cont, sealed: false }
+        Builder { kind, flags, version: 1, big, serial: 0, fields: Vec::new(), body: Vec::new(), cont, sealed: false }
     }
 
     /// Pads the header fields to 8 bytes before a field, returning its
@@ -201,6 +216,7 @@ impl Builder {
             final(self).cont@ == old(self).cont@,
             final(self).body@ == old(self).body@,
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
             final(self).sealed == old(self).sealed,
             r.is_ok() ==> final(self).fields.len() % 8 == 0 && final(self).fields.len() + add <= U32_MAX,
     {
@@ -229,6 +245,7 @@ impl Builder {
             final(self).cont@ == old(self).cont@,
             final(self).body@ == old(self).body@,
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
             final(self).sealed == old(self).sealed,
     {
         if s.len() > U32_MAX {
@@ -247,11 +264,12 @@ impl Builder {
                 return Err(e);
             },
         }
+        let big = self.big;
         self.fields.push(h);
         self.fields.push(1);
         self.fields.push(t);
         self.fields.push(0);
-        push_u32(&mut self.fields, s.len() as u32, false);
+        push_u32(&mut self.fields, s.len() as u32, big);
         append(&mut self.fields, s);
         self.fields.push(0);
         Ok(())
@@ -268,6 +286,7 @@ impl Builder {
             final(self).cont@ == old(self).cont@,
             final(self).body@ == old(self).body@,
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
             final(self).sealed == old(self).sealed,
     {
         if s.len() > 255 {
@@ -294,7 +313,7 @@ impl Builder {
     /// `message_append_field_uint32()`: the field `h`, a variant of a
     /// `u` holding `x`.
     // port: src/libsystemd/sd-bus/bus-message.c message_append_field_uint32 tested=bus_message_differential
-    // port: src/libsystemd/sd-bus/bus-message.c message_append_reply_cookie partial
+    // port: src/libsystemd/sd-bus/bus-message.c message_append_reply_cookie tested=bus_message_differential
     fn append_field_uint32(&mut self, h: u8, x: u32) -> (r: Result<(), i32>)
         requires
             old(self).wf(),
@@ -303,6 +322,7 @@ impl Builder {
             final(self).cont@ == old(self).cont@,
             final(self).body@ == old(self).body@,
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
             final(self).sealed == old(self).sealed,
     {
         match self.fields_align(8) {
@@ -311,11 +331,12 @@ impl Builder {
                 return Err(e);
             },
         }
+        let big = self.big;
         self.fields.push(h);
         self.fields.push(1);
         self.fields.push(b'u');
         self.fields.push(0);
-        push_u32(&mut self.fields, x, false);
+        push_u32(&mut self.fields, x, big);
         Ok(())
     }
 
@@ -332,6 +353,7 @@ impl Builder {
             final(self).cont@ == old(self).cont@,
             final(self).fields@ == old(self).fields@,
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
             final(self).sealed == old(self).sealed,
             final(self).body.len() >= old(self).body.len(),
             final(self).body@.subrange(0, old(self).body.len() as int) == old(self).body@,
@@ -373,12 +395,14 @@ impl Builder {
         ensures
             final(self).wf(),
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
             final(self).sealed == old(self).sealed,
             final(self).cont.len() == old(self).cont.len(),
     {
         if self.sealed {
             return Err(EPERM);
         }
+        let big = self.big;
         // The type and the enclosing container's signature.
         let li = self.last();
         let in_array = self.cont[li].enclosing == b'a';
@@ -414,7 +438,7 @@ impl Builder {
                             return Err(e);
                         },
                     }
-                    push_u32(&mut self.body, s.len() as u32, false);
+                    push_u32(&mut self.body, s.len() as u32, big);
                     append(&mut self.body, s);
                     self.body.push(0);
                 } else if t == b'o' {
@@ -436,7 +460,7 @@ impl Builder {
                             return Err(e);
                         },
                     }
-                    push_u32(&mut self.body, s.len() as u32, false);
+                    push_u32(&mut self.body, s.len() as u32, big);
                     append(&mut self.body, s);
                     self.body.push(0);
                 } else if t == b'g' {
@@ -479,7 +503,7 @@ impl Builder {
                         1
                     } else {
                         0
-                    }, false);
+                    }, big);
                 } else if t == b'n' || t == b'q' {
                     match self.body_align(2, 2) {
                         Ok(()) => {},
@@ -487,7 +511,7 @@ impl Builder {
                             return Err(e);
                         },
                     }
-                    push_u16(&mut self.body, (n & 0xffff) as u16, false);
+                    push_u16(&mut self.body, (n & 0xffff) as u16, big);
                 } else if t == b'i' || t == b'u' {
                     match self.body_align(4, 4) {
                         Ok(()) => {},
@@ -495,7 +519,7 @@ impl Builder {
                             return Err(e);
                         },
                     }
-                    push_u32(&mut self.body, (n & 0xffff_ffff) as u32, false);
+                    push_u32(&mut self.body, (n & 0xffff_ffff) as u32, big);
                 } else if t == b'x' || t == b't' || t == b'd' {
                     match self.body_align(8, 8) {
                         Ok(()) => {},
@@ -503,7 +527,7 @@ impl Builder {
                             return Err(e);
                         },
                     }
-                    push_u64(&mut self.body, n, false);
+                    push_u64(&mut self.body, n, big);
                 } else {
                     // `h` (a file descriptor) and any invalid type.
                     return Err(EINVAL);
@@ -548,6 +572,7 @@ impl Builder {
         ensures
             final(self).wf(),
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
             r.is_ok() ==> final(self).cont.len() == old(self).cont.len() + 1,
             r.is_err() ==> final(self).cont.len() == old(self).cont.len(),
     {
@@ -557,6 +582,7 @@ impl Builder {
         if self.cont.len() >= CONTAINER_DEPTH {
             return Err(ENOMEM);
         }
+        let big = self.big;
         let li = self.last();
         let in_array = self.cont[li].enclosing == b'a';
         let l = contents.len();
@@ -598,7 +624,7 @@ impl Builder {
                 },
             }
             array_at = self.body.len();
-            push_u32(&mut self.body, 0, false);
+            push_u32(&mut self.body, 0, big);
             match self.body_align(a, 0) {
                 Ok(()) => {},
                 Err(e) => {
@@ -731,6 +757,7 @@ impl Builder {
         ensures
             final(self).wf(),
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
             r.is_ok() ==> final(self).cont.len() + 1 == old(self).cont.len(),
             r.is_err() ==> final(self).cont.len() == old(self).cont.len(),
     {
@@ -740,6 +767,7 @@ impl Builder {
         if self.cont.len() <= 1 {
             return Err(EINVAL);
         }
+        let big = self.big;
         let li = self.last();
         if self.cont[li].enclosing != b'a' {
             if self.cont[li].index < self.cont[li].signature.len() {
@@ -754,7 +782,7 @@ impl Builder {
             if len > U32_MAX {
                 return Err(ENOMEM);
             }
-            set_u32_at(&mut self.body, at, len as u32);
+            set_u32(&mut self.body, at, len as u32, big);
         }
         let _popped = self.cont.pop();
         Ok(())
@@ -771,6 +799,7 @@ impl Builder {
         ensures
             final(self).wf(),
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
     {
         if self.sealed {
             return Err(EPERM);
@@ -820,6 +849,7 @@ impl Builder {
         ensures
             final(self).wf(),
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
     {
         if self.sealed {
             return Err(EPERM);
@@ -836,6 +866,7 @@ impl Builder {
             invariant
                 self.wf(),
                 self.kind == old(self).kind,
+                self.big == old(self).big,
                 i <= list.len(),
             decreases list.len() - i,
         {
@@ -861,6 +892,7 @@ impl Builder {
         ensures
             final(self).wf(),
             final(self).kind == old(self).kind,
+            final(self).big == old(self).big,
     {
         if self.sealed {
             return Err(EPERM);
@@ -888,12 +920,12 @@ impl Builder {
 
     /// `sd_bus_message_new_method_call()`.
     // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_method_call partial
-    pub fn new_method_call(dest: Option<&[u8]>, path: &[u8], iface: Option<&[u8]>, member: &[u8]) -> (r: Result<
+    pub fn new_method_call(big: bool, dest: Option<&[u8]>, path: &[u8], iface: Option<&[u8]>, member: &[u8]) -> (r: Result<
         Builder,
         i32,
     >)
         ensures
-            r matches Ok(b) ==> b.wf() && b.kind == METHOD_CALL && !b.sealed,
+            r matches Ok(b) ==> b.wf() && b.kind == METHOD_CALL && b.big == big && !b.sealed,
     {
         match dest {
             Some(d) => {
@@ -917,7 +949,7 @@ impl Builder {
         if !member_name_is_valid(member) {
             return Err(EINVAL);
         }
-        let mut m = Builder::new(METHOD_CALL, 0);
+        let mut m = Builder::new(METHOD_CALL, 0, big);
         match m.append_field_string(1, b'o', path) {
             Ok(()) => {},
             Err(e) => {
@@ -959,9 +991,9 @@ impl Builder {
     /// passes no destination.
     // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_signal_to partial
     // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_signal partial
-    pub fn new_signal_to(dest: Option<&[u8]>, path: &[u8], iface: &[u8], member: &[u8]) -> (r: Result<Builder, i32>)
+    pub fn new_signal_to(big: bool, dest: Option<&[u8]>, path: &[u8], iface: &[u8], member: &[u8]) -> (r: Result<Builder, i32>)
         ensures
-            r matches Ok(b) ==> b.wf() && b.kind == SIGNAL && !b.sealed,
+            r matches Ok(b) ==> b.wf() && b.kind == SIGNAL && b.big == big && !b.sealed,
     {
         match dest {
             Some(d) => {
@@ -980,7 +1012,7 @@ impl Builder {
         if !member_name_is_valid(member) {
             return Err(EINVAL);
         }
-        let mut m = Builder::new(SIGNAL, NO_REPLY_EXPECTED);
+        let mut m = Builder::new(SIGNAL, NO_REPLY_EXPECTED, big);
         match m.append_field_string(1, b'o', path) {
             Ok(()) => {},
             Err(e) => {
@@ -1014,11 +1046,11 @@ impl Builder {
     }
 
     /// `sd_bus_message_new_signal()`.
-    pub fn new_signal(path: &[u8], iface: &[u8], member: &[u8]) -> (r: Result<Builder, i32>)
+    pub fn new_signal(big: bool, path: &[u8], iface: &[u8], member: &[u8]) -> (r: Result<Builder, i32>)
         ensures
-            r matches Ok(b) ==> b.wf() && b.kind == SIGNAL && !b.sealed,
+            r matches Ok(b) ==> b.wf() && b.kind == SIGNAL && b.big == big && !b.sealed,
     {
-        Builder::new_signal_to(None, path, iface, member)
+        Builder::new_signal_to(big, None, path, iface, member)
     }
 
     /// `message_new_reply()` with `SD_BUS_MESSAGE_METHOD_RETURN`: the
@@ -1026,14 +1058,14 @@ impl Builder {
     /// modelled, so no destination field is written.
     // port: src/libsystemd/sd-bus/bus-message.c message_new_reply partial
     // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_method_return partial
-    pub fn new_method_return(cookie: u32) -> (r: Result<Builder, i32>)
+    pub fn new_method_return(big: bool, cookie: u32) -> (r: Result<Builder, i32>)
         ensures
-            r matches Ok(b) ==> b.wf() && b.kind == METHOD_RETURN && !b.sealed,
+            r matches Ok(b) ==> b.wf() && b.kind == METHOD_RETURN && b.big == big && !b.sealed,
     {
         if cookie == 0 {
             return Err(EOPNOTSUPP);
         }
-        let mut m = Builder::new(METHOD_RETURN, NO_REPLY_EXPECTED);
+        let mut m = Builder::new(METHOD_RETURN, NO_REPLY_EXPECTED, big);
         match m.append_field_uint32(5, cookie) {
             Ok(()) => {},
             Err(e) => {
@@ -1043,27 +1075,48 @@ impl Builder {
         Ok(m)
     }
 
-    /// `sd_bus_message_new_method_error()`: the error reply to a call
-    /// whose cookie is `cookie`, with this error name and, if given, this
-    /// message (a string written into the body).
-    // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_method_error partial
-    pub fn new_method_error(cookie: u32, name: &[u8], message: Option<&[u8]>) -> (r: Result<Builder, i32>)
+    /// The body an error reply shares: a `METHOD_ERROR` message with
+    /// `NO_REPLY_EXPECTED` set, the reply-serial field (`message_append_reply_cookie()`,
+    /// which casts the cookie to `u32`), an optional destination field
+    /// (upstream's `bus->unique_name` for a synthetic error), the
+    /// error-name field, and, if given, the message string in the body.
+    /// `require_cookie` is the `cookie == 0 ==> -EOPNOTSUPP` of
+    /// `message_new_reply()`; a synthetic error has no such check. (A
+    /// private helper; the public constructors below carry the `// port:`
+    /// lines.)
+    fn error_reply(big: bool, cookie: u32, require_cookie: bool, dest: Option<&[u8]>, name: &[u8], message: Option<&[u8]>) -> (r: Result<
+        Builder,
+        i32,
+    >)
         ensures
-            r matches Ok(b) ==> b.wf() && b.kind == METHOD_ERROR && !b.sealed,
+            r matches Ok(b) ==> b.wf() && b.kind == METHOD_ERROR && b.big == big && !b.sealed,
     {
-        if cookie == 0 {
+        if require_cookie && cookie == 0 {
             return Err(EOPNOTSUPP);
         }
         // sd_bus_error_is_set(): a non-empty name.
         if name.len() == 0 {
             return Err(EINVAL);
         }
-        let mut m = Builder::new(METHOD_ERROR, NO_REPLY_EXPECTED);
+        let mut m = Builder::new(METHOD_ERROR, NO_REPLY_EXPECTED, big);
         match m.append_field_uint32(5, cookie) {
             Ok(()) => {},
             Err(e) => {
                 return Err(e);
             },
+        }
+        // The destination is not validated here: upstream writes
+        // `bus->unique_name` (already a valid unique name) as is.
+        match dest {
+            Some(d) => {
+                match m.append_field_string(6, b's', d) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+            },
+            None => {},
         }
         match m.append_field_string(4, b's', name) {
             Ok(()) => {},
@@ -1084,22 +1137,77 @@ impl Builder {
         }
         Ok(m)
     }
-}
 
-/// Overwrites the little-endian 32-bit integer at `at`.
-fn set_u32_at(buf: &mut Vec<u8>, at: usize, v: u32)
-    requires
-        at + 4 <= old(buf).len(),
-    ensures
-        final(buf).len() == old(buf).len(),
-{
-    buf.set(at, (v & 0xff) as u8);
-    buf.set(at + 1, ((v >> 8) & 0xff) as u8);
-    buf.set(at + 2, ((v >> 16) & 0xff) as u8);
-    buf.set(at + 3, (v >> 24) as u8);
+    /// `sd_bus_message_new_method_error()`: the error reply to a call
+    /// whose cookie is `cookie`, with this error name and, if given, this
+    /// message (a string written into the body). The call's sender is not
+    /// modelled, so no destination field is written.
+    // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_method_error partial
+    pub fn new_method_error(big: bool, cookie: u32, name: &[u8], message: Option<&[u8]>) -> (r: Result<Builder, i32>)
+        ensures
+            r matches Ok(b) ==> b.wf() && b.kind == METHOD_ERROR && b.big == big && !b.sealed,
+    {
+        Builder::error_reply(big, cookie, true, None, name, message)
+    }
+
+    /// `bus_message_new_synthetic_error()`: an error reply built without a
+    /// call, for the error name and, if given, the message. `cookie` is
+    /// not required to be non-zero. `dest` is upstream's `bus->unique_name`
+    /// (written as the destination field when the bus has one); the sender
+    /// upstream then sets is not a wire field of the built message.
+    // port: src/libsystemd/sd-bus/bus-message.c bus_message_new_synthetic_error partial
+    pub fn new_synthetic_error(big: bool, cookie: u32, dest: Option<&[u8]>, name: &[u8], message: Option<&[u8]>) -> (r: Result<
+        Builder,
+        i32,
+    >)
+        ensures
+            r matches Ok(b) ==> b.wf() && b.kind == METHOD_ERROR && b.big == big && !b.sealed,
+    {
+        Builder::error_reply(big, cookie, false, dest, name, message)
+    }
+
+    /// `sd_bus_message_new_method_errorf()`: like
+    /// [`Builder::new_method_error`], with the `printf`-formatted message
+    /// always present. Upstream's `sd_bus_error_setfv()` does the
+    /// formatting; the already-formatted message is the argument here.
+    // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_method_errorf partial
+    pub fn new_method_errorf(big: bool, cookie: u32, name: &[u8], message: &[u8]) -> (r: Result<Builder, i32>)
+        ensures
+            r matches Ok(b) ==> b.wf() && b.kind == METHOD_ERROR && b.big == big && !b.sealed,
+    {
+        Builder::error_reply(big, cookie, true, None, name, Some(message))
+    }
+
+    /// `sd_bus_message_new_method_errno()`: the error reply whose name and
+    /// message come from an `errno` (or from a set error). The
+    /// errno-to-name translation and the message are upstream's
+    /// `sd_bus_error_set_errno()`, outside `bus-message.c`; the resulting
+    /// name and message are the arguments here.
+    // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_method_errno partial
+    pub fn new_method_errno(big: bool, cookie: u32, name: &[u8], message: Option<&[u8]>) -> (r: Result<Builder, i32>)
+        ensures
+            r matches Ok(b) ==> b.wf() && b.kind == METHOD_ERROR && b.big == big && !b.sealed,
+    {
+        Builder::error_reply(big, cookie, true, None, name, message)
+    }
+
+    /// `sd_bus_message_new_method_errnof()`: like
+    /// [`Builder::new_method_errno`] with a `printf`-formatted message.
+    /// The name and the formatted message (upstream's
+    /// `sd_bus_error_set_errnofv()`) are the arguments here.
+    // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_new_method_errnof partial
+    pub fn new_method_errnof(big: bool, cookie: u32, name: &[u8], message: &[u8]) -> (r: Result<Builder, i32>)
+        ensures
+            r matches Ok(b) ==> b.wf() && b.kind == METHOD_ERROR && b.big == big && !b.sealed,
+    {
+        Builder::error_reply(big, cookie, true, None, name, Some(message))
+    }
 }
 
 } // verus!
+
+// `set_u32_at` was removed: the array length word is now written through
+// `bus_wire::set_u32`, which takes the byte order.
 
 // The final assembly only concatenates the buffers the verified code
 // built; it decides nothing.
@@ -1109,14 +1217,17 @@ impl Builder {
     pub fn into_blob(self) -> Vec<u8> {
         let fields_size = self.fields.len() as u32;
         let body_size = self.body.len() as u32;
+        // The 32-bit fields of the header follow the message's byte order,
+        // the same order the verified code wrote the fields and the body.
+        let u32_bytes = |v: u32| if self.big { v.to_be_bytes() } else { v.to_le_bytes() };
         let mut out = Vec::with_capacity(HEADER_SIZE + self.fields.len() + 8 + self.body.len());
-        out.push(b'l');
+        out.push(if self.big { b'B' } else { b'l' });
         out.push(self.kind);
         out.push(self.flags);
         out.push(self.version);
-        out.extend_from_slice(&body_size.to_le_bytes());
-        out.extend_from_slice(&self.serial.to_le_bytes());
-        out.extend_from_slice(&fields_size.to_le_bytes());
+        out.extend_from_slice(&u32_bytes(body_size));
+        out.extend_from_slice(&u32_bytes(self.serial));
+        out.extend_from_slice(&u32_bytes(fields_size));
         out.extend_from_slice(&self.fields);
         while out.len() % 8 != 0 {
             out.push(0);
