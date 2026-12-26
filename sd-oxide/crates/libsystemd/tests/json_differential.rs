@@ -1284,6 +1284,9 @@ const BWORDS: &[&[u8]] = &[b"a", b"", b"hi", b"name", b"\xc3\xa9", b"x/y", b"ZZ"
 /// Distinct keys for an object (deduplicated by the generator).
 const BKEYS: &[&[u8]] = &[b"a", b"b", b"c", b"k1", b"k2", b"", b"x", b"\xc3\xa9"];
 
+/// Boolean-string words for the `yes_no_string` dispatch field.
+const BOOLWORDS: &[&[u8]] = &[b"yes", b"no", b"true", b"false", b"on", b"off", b"y", b"n", b"1", b"0", b"YES", b"Off"];
+
 fn rand_bytes(rng: &mut Rng) -> Vec<u8> {
     let len = rng.below(10);
     (0..len).map(|_| rng.next() as u8).collect()
@@ -1562,6 +1565,8 @@ fn matches_upstream_on_build() {
 const DISPCODES: &[&str] = &[
     "cs", "s", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "dbl", "bool", "ibool", "tri", "var", "varn", "id128", "uid",
     "unsup", "none",
+    // json-util.c dispatchers (L1.7, issue #313).
+    "sne", "lvl", "af", "ifi", "jid", "yn", "ba", "ub64", "uhex", "uhex32",
 ];
 
 /// The `.type` codes the oracle knows (`inv` is `_SD_JSON_VARIANT_TYPE_INVALID`).
@@ -1571,7 +1576,12 @@ const TYPECODES: &[&str] = &["inv", "str", "int", "uint", "real", "num", "bool",
 /// fallback this port defers. Such a field must not be fed a bare JSON
 /// string that would reach the dispatcher (i.e. with `.type` `inv` or `str`).
 fn fallback_numeric(dcode: &str) -> bool {
-    matches!(dcode, "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "dbl" | "uid")
+    // The json-util dispatchers lvl/af/ifi/jid reach sd_json_dispatch_int /
+    // sd_json_dispatch_uint32, so they inherit the same deferred fallback.
+    matches!(
+        dcode,
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "dbl" | "uid" | "lvl" | "af" | "ifi" | "jid"
+    )
 }
 
 fn dispatcher_of(code: &str) -> Option<json::Dispatcher> {
@@ -1596,6 +1606,16 @@ fn dispatcher_of(code: &str) -> Option<json::Dispatcher> {
         "id128" => Id128,
         "uid" => UidGid,
         "unsup" => Unsupported,
+        "sne" => StringNonEmpty,
+        "lvl" => LogLevel,
+        "af" => AddressFamily,
+        "ifi" => Ifindex,
+        "jid" => JobId,
+        "yn" => YesNoString,
+        "ba" => ByteArrayIovec,
+        "ub64" => Unbase64Iovec,
+        "uhex" => UnhexIovec,
+        "uhex32" => UnhexIovec32,
         _ => return None,
     })
 }
@@ -1619,14 +1639,15 @@ fn jsontype_of(code: &str) -> Option<JsonType> {
 fn fmt_slot(code: &str, slot: &json::Slot) -> String {
     use json::Slot;
     match (code, slot) {
-        ("cs" | "s", Slot::Str(o)) => o.as_ref().map_or_else(|| "-".to_owned(), |b| hex(b)),
+        ("cs" | "s" | "sne", Slot::Str(o)) => o.as_ref().map_or_else(|| "-".to_owned(), |b| hex(b)),
         ("i8" | "i16" | "i32" | "i64", Slot::I64(i)) => format!("{i}"),
-        ("u8" | "u16" | "u32" | "u64" | "uid", Slot::U64(u)) => format!("{u}"),
+        ("u8" | "u16" | "u32" | "u64" | "uid" | "jid", Slot::U64(u)) => format!("{u}"),
         ("dbl", Slot::Real(o)) => format!("{:016x}", o.map_or(0x7ff8_0000_0000_0000u64, f64::to_bits)),
         ("bool", Slot::Bool(b)) => u8::from(*b).to_string(),
-        ("ibool" | "tri", Slot::Int(i)) => format!("{i}"),
+        ("ibool" | "tri" | "lvl" | "af" | "ifi" | "yn", Slot::Int(i)) => format!("{i}"),
         ("var" | "varn", Slot::Var(o)) => o.as_ref().map_or_else(|| "-".to_owned(), fmt0),
         ("id128", Slot::Id128(id)) => id.iter().map(|b| format!("{b:02x}")).collect(),
+        ("ba" | "ub64" | "uhex" | "uhex32", Slot::Iovec(b)) => format!("{}:{}", b.len(), rawhex(b)),
         // "none" / "unsup" (Slot::Unit), or an unreachable variant mismatch.
         _ => "-".to_owned(),
     }
@@ -1677,15 +1698,30 @@ fn quote(b: &[u8]) -> Vec<u8> {
     v
 }
 
-/// A JSON string / array / object value for a dispatch field.
+/// A JSON string / array / object value for a dispatch field. Several
+/// shapes feed the json-util string dispatchers: boolean words (`yn`), hex
+/// (`uhex`/`uhex32`) and Base64 (`ub64`).
 fn gen_dispatch_string_value(rng: &mut Rng) -> Vec<u8> {
-    match rng.below(6) {
+    match rng.below(16) {
         0 => quote(rng.pick::<[u8]>(BWORDS)),
         1 => b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
         2 => b"\"12345678-9abc-def0-1234-56789abcdef0\"".to_vec(),
         3 => b"\"5\"".to_vec(),
         4 => b"\"zzz\"".to_vec(),
-        _ => quote(b""),
+        5 => quote(b""),
+        // Boolean strings for yes_no_string.
+        6 => quote(rng.pick::<[u8]>(BOOLWORDS)),
+        // Hex for the unhex iovecs (even and odd length, and 32 bytes).
+        7 => b"\"deadbeef\"".to_vec(),
+        8 => b"\"abc\"".to_vec(),
+        9 => b"\"0011223344556677889900aabbccddeeff00112233445566778899aabbccddee\"".to_vec(),
+        10 => b"\"zz\"".to_vec(),
+        // Base64 for the unbase64 iovec (valid, padded, and invalid).
+        11 => b"\"aGVsbG8=\"".to_vec(),
+        12 => b"\"YWJjZA==\"".to_vec(),
+        13 => b"\"!!!!\"".to_vec(),
+        14 => b"\"\"".to_vec(),
+        _ => quote(rng.pick::<[u8]>(BWORDS)),
     }
 }
 
@@ -1695,7 +1731,7 @@ fn gen_dispatch_value(rng: &mut Rng, allow_string: bool) -> Vec<u8> {
     if allow_string && rng.chance(3) {
         return gen_dispatch_string_value(rng);
     }
-    match rng.below(26) {
+    match rng.below(30) {
         0 => b"null".to_vec(),
         1 => b"true".to_vec(),
         2 => b"false".to_vec(),
@@ -1721,6 +1757,11 @@ fn gen_dispatch_value(rng: &mut Rng, allow_string: bool) -> Vec<u8> {
         22 => b"[\"a\",\"b\"]".to_vec(),
         23 => b"[\"a\",1]".to_vec(),
         24 => b"[]".to_vec(),
+        // Byte arrays for byte_array_iovec (in range, out of range, negative).
+        25 => b"[1,2,3]".to_vec(),
+        26 => b"[255,0,128]".to_vec(),
+        27 => b"[256]".to_vec(),
+        28 => b"[-1]".to_vec(),
         _ => b"{}".to_vec(),
     }
 }
@@ -1744,6 +1785,11 @@ fn gen_gflags(rng: &mut Rng) -> u32 {
     if rng.chance(4) {
         f |= json::DISPATCH_NULL_TO_ZERO;
     }
+    // SD_JSON_RELAX is read only by the json-util dispatchers (lvl/af/ifi);
+    // no base dispatcher or the dispatch loop itself looks at it.
+    if rng.chance(4) {
+        f |= json::DISPATCH_RELAX;
+    }
     f
 }
 
@@ -1764,9 +1810,14 @@ fn gen_fflags(rng: &mut Rng, dcode: &str) -> u32 {
     if rng.chance(4) {
         f |= json::DISPATCH_PERMISSIVE;
     }
-    // STRICT only where its handling is ported (not string).
-    if !matches!(dcode, "cs" | "s") && rng.chance(4) {
+    // STRICT only where its handling is ported: not for the string
+    // dispatchers (cs/s/sne), whose STRICT string_is_safe check is deferred.
+    if !matches!(dcode, "cs" | "s" | "sne") && rng.chance(4) {
         f |= json::DISPATCH_STRICT;
+    }
+    // RELAX changes lvl/af/ifi; harmless elsewhere.
+    if rng.chance(4) {
+        f |= json::DISPATCH_RELAX;
     }
     f
 }
@@ -1870,6 +1921,72 @@ fn dispatch_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
         0,
         vec![f(b"a", "str", "s", 0), f(b"b", "bool", "bool", 0), f(b"c", "inv", "var", 0)],
     ));
+
+    // json-util.c dispatchers (L1.7, issue #313), one case per branch.
+    // string_non_empty: non-empty string; empty and null -> NULL; non-string -> EINVAL.
+    specs.push((obj(b"{\"a\":\"hi\"}"), 0, vec![f(b"a", "inv", "sne", 0)]));
+    specs.push((obj(b"{\"a\":\"\"}"), 0, vec![f(b"a", "inv", "sne", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "sne", 0)]));
+    specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "sne", 0)]));
+    // log_level: valid, out of range, null (default/relax/strict), relaxed negative.
+    specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "lvl", 0)]));
+    specs.push((obj(b"{\"a\":8}"), 0, vec![f(b"a", "inv", "lvl", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "lvl", 0)]));
+    specs.push((obj(b"{\"a\":null}"), json::DISPATCH_RELAX, vec![f(b"a", "inv", "lvl", 0)]));
+    specs.push((obj(b"{\"a\":null}"), json::DISPATCH_STRICT, vec![f(b"a", "inv", "lvl", 0)]));
+    specs.push((obj(b"{\"a\":-3}"), json::DISPATCH_RELAX, vec![f(b"a", "inv", "lvl", 0)]));
+    specs.push((obj(b"{\"a\":-3}"), 0, vec![f(b"a", "inv", "lvl", 0)]));
+    // address_family: AF_INET, AF_INET6, AF_UNSPEC (relax/not), null relaxed, out of range, negative.
+    specs.push((obj(b"{\"a\":2}"), 0, vec![f(b"a", "inv", "af", 0)]));
+    specs.push((obj(b"{\"a\":10}"), 0, vec![f(b"a", "inv", "af", 0)]));
+    specs.push((obj(b"{\"a\":0}"), 0, vec![f(b"a", "inv", "af", 0)]));
+    specs.push((obj(b"{\"a\":0}"), json::DISPATCH_RELAX, vec![f(b"a", "inv", "af", 0)]));
+    specs.push((obj(b"{\"a\":null}"), json::DISPATCH_RELAX, vec![f(b"a", "inv", "af", 0)]));
+    specs.push((obj(b"{\"a\":3}"), 0, vec![f(b"a", "inv", "af", 0)]));
+    specs.push((obj(b"{\"a\":-1}"), 0, vec![f(b"a", "inv", "af", 0)]));
+    // ifindex: positive, zero (relax/not), null, negative.
+    specs.push((obj(b"{\"a\":3}"), 0, vec![f(b"a", "inv", "ifi", 0)]));
+    specs.push((obj(b"{\"a\":0}"), 0, vec![f(b"a", "inv", "ifi", 0)]));
+    specs.push((obj(b"{\"a\":0}"), json::DISPATCH_RELAX, vec![f(b"a", "inv", "ifi", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "ifi", 0)]));
+    specs.push((obj(b"{\"a\":-5}"), 0, vec![f(b"a", "inv", "ifi", 0)]));
+    // job_id: non-zero, zero -> EINVAL, null -> 0, out of range.
+    specs.push((obj(b"{\"a\":7}"), 0, vec![f(b"a", "inv", "jid", 0)]));
+    specs.push((obj(b"{\"a\":0}"), 0, vec![f(b"a", "inv", "jid", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "jid", 0)]));
+    specs.push((obj(b"{\"a\":4294967296}"), 0, vec![f(b"a", "inv", "jid", 0)]));
+    // yes_no_string: yes, off, bad string, non-string, null.
+    specs.push((obj(b"{\"a\":\"yes\"}"), 0, vec![f(b"a", "inv", "yn", 0)]));
+    specs.push((obj(b"{\"a\":\"off\"}"), 0, vec![f(b"a", "inv", "yn", 0)]));
+    specs.push((obj(b"{\"a\":\"maybe\"}"), 0, vec![f(b"a", "inv", "yn", 0)]));
+    specs.push((obj(b"{\"a\":1}"), 0, vec![f(b"a", "inv", "yn", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "yn", 0)]));
+    // byte_array_iovec: bytes, out of range, negative, non-unsigned element, null, non-array.
+    specs.push((obj(b"{\"a\":[1,2,255]}"), 0, vec![f(b"a", "inv", "ba", 0)]));
+    specs.push((obj(b"{\"a\":[256]}"), 0, vec![f(b"a", "inv", "ba", 0)]));
+    specs.push((obj(b"{\"a\":[-1]}"), 0, vec![f(b"a", "inv", "ba", 0)]));
+    specs.push((obj(b"{\"a\":[\"x\"]}"), 0, vec![f(b"a", "inv", "ba", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "ba", 0)]));
+    specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "ba", 0)]));
+    // unhex_iovec: valid, odd length (EPIPE), bad digit (EINVAL), non-string, null.
+    specs.push((obj(b"{\"a\":\"deadbeef\"}"), 0, vec![f(b"a", "inv", "uhex", 0)]));
+    specs.push((obj(b"{\"a\":\"abc\"}"), 0, vec![f(b"a", "inv", "uhex", 0)]));
+    specs.push((obj(b"{\"a\":\"zz\"}"), 0, vec![f(b"a", "inv", "uhex", 0)]));
+    specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "uhex", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "uhex", 0)]));
+    // unhex_iovec32: exactly 32 bytes, else EINVAL.
+    specs.push((
+        obj(b"{\"a\":\"0011223344556677889900aabbccddeeff00112233445566778899aabbccddee\"}"),
+        0,
+        vec![f(b"a", "inv", "uhex32", 0)],
+    ));
+    specs.push((obj(b"{\"a\":\"deadbeef\"}"), 0, vec![f(b"a", "inv", "uhex32", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "uhex32", 0)]));
+    // unbase64_iovec: valid, invalid, non-string, null.
+    specs.push((obj(b"{\"a\":\"aGVsbG8=\"}"), 0, vec![f(b"a", "inv", "ub64", 0)]));
+    specs.push((obj(b"{\"a\":\"!!!!\"}"), 0, vec![f(b"a", "inv", "ub64", 0)]));
+    specs.push((obj(b"{\"a\":5}"), 0, vec![f(b"a", "inv", "ub64", 0)]));
+    specs.push((obj(b"{\"a\":null}"), 0, vec![f(b"a", "inv", "ub64", 0)]));
 
     let mut commands = Vec::new();
     let mut ours = Vec::new();

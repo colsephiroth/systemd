@@ -1391,7 +1391,7 @@ src/basic/os-util.h	load_os_release_pairs	3	not-started
 src/basic/os-util.h	path_is_os_tree	3	not-started
 src/basic/parse-util.c	mangle_base	18	tested	sd_unit_file::parse::mangle_base	settings_differential
 src/basic/parse-util.c	nft_identifier_valid	9	not-started
-src/basic/parse-util.c	parse_boolean	21	tested	sd_unit_file::parse::parse_boolean	settings_differential
+src/basic/parse-util.c	parse_boolean	21	tested	sd_unit_file::parse::parse_boolean,sd_verified::json::parse_boolean	json_differential,settings_differential
 src/basic/parse-util.c	parse_capability_set	27	not-started
 src/basic/parse-util.c	parse_errno	13	not-started
 src/basic/parse-util.c	parse_fd	10	not-started
@@ -2179,7 +2179,7 @@ src/basic/syslog-util.c	log_facility_unshifted_from_string	1	not-started
 src/basic/syslog-util.c	log_facility_unshifted_is_valid	3	not-started
 src/basic/syslog-util.c	log_facility_unshifted_to_string_alloc	1	not-started
 src/basic/syslog-util.c	log_level_from_string	1	not-started
-src/basic/syslog-util.c	log_level_is_valid	3	not-started
+src/basic/syslog-util.c	log_level_is_valid	3	tested	sd_verified::json::disp_log_level	json_differential
 src/basic/syslog-util.c	log_level_to_string_alloc	1	not-started
 src/basic/syslog-util.c	log_namespace_name_valid	9	tested	sd_unit_file::context::log_namespace_name_valid	settings_differential
 src/basic/syslog-util.c	syslog_parse_priority	35	not-started
@@ -4545,8 +4545,8 @@ src/libsystemd/sd-json/json-stream.c	phase_is_reading	7	not-started
 src/libsystemd/sd-json/json-stream.h	json_stream_description	3	not-started
 src/libsystemd/sd-json/json-stream.h	json_stream_enqueue	3	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_access_mode	29	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_address_family	18	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_byte_array_iovec	33	not-started
+src/libsystemd/sd-json/json-util.c	json_dispatch_address_family	18	tested	sd_verified::json::disp_address_family	json_differential
+src/libsystemd/sd-json/json-util.c	json_dispatch_byte_array_iovec	33	tested	sd_verified::json::disp_byte_array_iovec	json_differential
 src/libsystemd/sd-json/json-util.c	json_dispatch_const_filename	16	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_const_path	17	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_const_unit_name	21	not-started
@@ -4557,24 +4557,24 @@ src/libsystemd/sd-json/json-util.c	json_dispatch_dual_timestamp	16	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_filename	12	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_http_url	15	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_http_urls	13	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_ifindex	14	not-started
+src/libsystemd/sd-json/json-util.c	json_dispatch_ifindex	14	tested	sd_verified::json::disp_ifindex	json_differential
 src/libsystemd/sd-json/json-util.c	json_dispatch_in6_addr	26	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_in_addr	26	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_in_addr_data	44	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_job_id	16	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_log_level	18	not-started
+src/libsystemd/sd-json/json-util.c	json_dispatch_job_id	16	tested	sd_verified::json::disp_job_id	json_differential
+src/libsystemd/sd-json/json-util.c	json_dispatch_log_level	18	tested	sd_verified::json::disp_log_level	json_differential
 src/libsystemd/sd-json/json-util.c	json_dispatch_path	12	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_pidref	89	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_string_non_empty	14	not-started
+src/libsystemd/sd-json/json-util.c	json_dispatch_string_non_empty	14	tested	sd_verified::json::disp_string_non_empty	json_differential
 src/libsystemd/sd-json/json-util.c	json_dispatch_strv_environment	27	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_strv_path	24	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_unbase64_iovec	18	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_unhex_iovec	18	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_unhex_iovec32	17	not-started
+src/libsystemd/sd-json/json-util.c	json_dispatch_unbase64_iovec	18	tested	sd_verified::json::disp_unbase64_iovec	json_differential
+src/libsystemd/sd-json/json-util.c	json_dispatch_unhex_iovec	18	tested	sd_verified::json::disp_unhex_iovec	json_differential
+src/libsystemd/sd-json/json-util.c	json_dispatch_unhex_iovec32	17	tested	sd_verified::json::disp_unhex_iovec32	json_differential
 src/libsystemd/sd-json/json-util.c	json_dispatch_user_group_name	12	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_version	12	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_versions	13	not-started
-src/libsystemd/sd-json/json-util.c	json_dispatch_yes_no_string	19	not-started
+src/libsystemd/sd-json/json-util.c	json_dispatch_yes_no_string	19	tested	sd_verified::json::disp_yes_no_string	json_differential
 src/libsystemd/sd-json/json-util.c	json_seq_extract	46	not-started
 src/libsystemd/sd-json/json-util.c	json_variant_compare	78	not-started
 src/libsystemd/sd-json/json-util.c	json_variant_new_devnum	8	not-started
