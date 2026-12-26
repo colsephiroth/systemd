@@ -57,6 +57,30 @@
  *                               elements, the status and formatted result
  *
  * (sd_json_variant_normalize() is not compared; see do_tree_op().)
+ *
+ * The variant-changing operations (L1.3, issue #309), each making a new
+ * variant. V, VALUE, M and ELEM are "x" and hex of a JSON text; FIELD and
+ * each Ki are "x" and hex of a (NUL-free) byte string. The answer is
+ * "<cmd> r=<status>" and, when the status is non-negative, the formatted
+ * result as "<len>:<hex>".
+ *
+ *   set_field V FIELD VALUE        sd_json_variant_set_field()
+ *   set_fieldb V FIELD VALUE       sd_json_variant_set_fieldb(), VALUE built
+ *                                  with SD_JSON_BUILD_VARIANT
+ *   set_field_string V FIELD S     sd_json_variant_set_field_string(), S a
+ *                                  byte string ("x" and hex)
+ *   set_field_int V FIELD DECIMAL  sd_json_variant_set_field_integer()
+ *   set_field_uint V FIELD DECIMAL sd_json_variant_set_field_unsigned()
+ *   set_field_bool V FIELD B       sd_json_variant_set_field_boolean()
+ *   set_field_id128 V FIELD ID     sd_json_variant_set_field_id128(), 16 bytes
+ *   set_field_uuid V FIELD ID      sd_json_variant_set_field_uuid(), 16 bytes
+ *   set_field_strv V FIELD N S1..  sd_json_variant_set_field_strv()
+ *   merge V M                      sd_json_variant_merge_object()
+ *   mergeb V M                     sd_json_variant_merge_objectb()
+ *   append V ELEM                  sd_json_variant_append_array()
+ *   append_nodup V ELEM            sd_json_variant_append_array_nodup()
+ *   appendb V ELEM                 sd_json_variant_append_arrayb()
+ *   filter V N K1..KN              sd_json_variant_filter(), N keys to remove
  */
 
 #include <errno.h>
@@ -457,6 +481,173 @@ static void do_decode(const char *cmd, const char *a) {
         free(s);
 }
 
+/* Print the status and, when non-negative, the formatted value of a variant
+ * operation: "<cmd> r=<status> <len>:<hex>" on success, "<cmd> r=<status>"
+ * on error. Matches op_line() in the Rust test. */
+static void print_op_result(const char *cmd, int r, sd_json_variant *v) {
+        if (r >= 0) {
+                printf("%s r=%d ", cmd, r);
+                print_fmt0(v);
+        } else
+                printf("%s r=%d", cmd, r);
+        putchar('\n');
+}
+
+/* sd_json_variant_set_field() over a parsed value and a parsed field value. */
+static void do_set_field(const char *a_v, const char *a_field, const char *a_val) {
+        int rv, rval;
+        sd_json_variant *v = parse_arg(a_v, &rv);
+        sd_json_variant *val = parse_arg(a_val, &rval);
+        char *field = arg_bytes(a_field);
+        if (rv < 0 || rval < 0 || !field)
+                printf("set_field perr\n");
+        else {
+                int r = sd_json_variant_set_field(&v, field, val);
+                print_op_result("set_field", r, v);
+        }
+        sd_json_variant_unref(v);
+        sd_json_variant_unref(val);
+        free(field);
+}
+
+/* sd_json_variant_set_fieldb() with the value built from a pre-parsed variant
+ * via SD_JSON_BUILD_VARIANT: the vararg builder's variant case. */
+static void do_set_fieldb(const char *a_v, const char *a_field, const char *a_val) {
+        int rv, rval;
+        sd_json_variant *v = parse_arg(a_v, &rv);
+        sd_json_variant *val = parse_arg(a_val, &rval);
+        char *field = arg_bytes(a_field);
+        if (rv < 0 || rval < 0 || !field)
+                printf("set_fieldb perr\n");
+        else {
+                int r = sd_json_variant_set_fieldb(&v, field, SD_JSON_BUILD_VARIANT(val));
+                print_op_result("set_fieldb", r, v);
+        }
+        sd_json_variant_unref(v);
+        sd_json_variant_unref(val);
+        free(field);
+}
+
+/* The typed set_field_* commands: the value is built from a typed argument. */
+static void do_set_field_typed(char **argv, int argc) {
+        const char *cmd = argv[0];
+        int rv;
+        sd_json_variant *v = argc >= 2 ? parse_arg(argv[1], &rv) : NULL;
+        char *field = argc >= 3 ? arg_bytes(argv[2]) : NULL;
+        int r = -EINVAL;
+
+        if (argc < 4 || rv < 0 || !field) {
+                printf("%s perr\n", cmd);
+                goto done;
+        }
+
+        if (strcmp(cmd, "set_field_string") == 0) {
+                char *s = arg_bytes(argv[3]);
+                r = sd_json_variant_set_field_string(&v, field, s);
+                free(s);
+        } else if (strcmp(cmd, "set_field_int") == 0)
+                r = sd_json_variant_set_field_integer(&v, field, (int64_t) strtoll(argv[3], NULL, 10));
+        else if (strcmp(cmd, "set_field_uint") == 0)
+                r = sd_json_variant_set_field_unsigned(&v, field, (uint64_t) strtoull(argv[3], NULL, 10));
+        else if (strcmp(cmd, "set_field_bool") == 0)
+                r = sd_json_variant_set_field_boolean(&v, field, (int) strtol(argv[3], NULL, 10));
+        else if (strcmp(cmd, "set_field_id128") == 0)
+                r = sd_json_variant_set_field_id128(&v, field, arg_id128(argv[3]));
+        else if (strcmp(cmd, "set_field_uuid") == 0)
+                r = sd_json_variant_set_field_uuid(&v, field, arg_id128(argv[3]));
+        else if (strcmp(cmd, "set_field_strv") == 0) {
+                int cnt = (int) strtol(argv[3], NULL, 10);
+                char **l = calloc((size_t) cnt + 1, sizeof(char*));
+                if (!l)
+                        exit(3);
+                int ok = 1;
+                for (int i = 0; i < cnt; i++) {
+                        if (4 + i >= argc) { ok = 0; break; }
+                        l[i] = arg_bytes(argv[4 + i]);
+                        if (!l[i]) { ok = 0; break; }
+                }
+                if (ok)
+                        r = sd_json_variant_set_field_strv(&v, field, l);
+                for (int i = 0; i < cnt; i++)
+                        free(l[i]);
+                free(l);
+                if (!ok) {
+                        printf("%s perr\n", cmd);
+                        goto done;
+                }
+        }
+
+        print_op_result(cmd, r, v);
+done:
+        sd_json_variant_unref(v);
+        free(field);
+}
+
+/* sd_json_variant_merge_object() / _merge_objectb() over two parsed values. */
+static void do_merge(const char *cmd, const char *a_v, const char *a_m) {
+        int rv, rm;
+        sd_json_variant *v = parse_arg(a_v, &rv);
+        sd_json_variant *m = parse_arg(a_m, &rm);
+        if (rv < 0 || rm < 0)
+                printf("%s perr\n", cmd);
+        else if (strcmp(cmd, "mergeb") == 0) {
+                int r = sd_json_variant_merge_objectb(&v, SD_JSON_BUILD_VARIANT(m));
+                print_op_result(cmd, r, v);
+        } else {
+                int r = sd_json_variant_merge_object(&v, m);
+                print_op_result(cmd, r, v);
+        }
+        sd_json_variant_unref(v);
+        sd_json_variant_unref(m);
+}
+
+/* sd_json_variant_append_array() / _nodup() / _appendb() over parsed values. */
+static void do_append(const char *cmd, const char *a_v, const char *a_e) {
+        int rv, re;
+        sd_json_variant *v = parse_arg(a_v, &rv);
+        sd_json_variant *e = parse_arg(a_e, &re);
+        if (rv < 0 || re < 0)
+                printf("%s perr\n", cmd);
+        else if (strcmp(cmd, "append_nodup") == 0) {
+                int r = sd_json_variant_append_array_nodup(&v, e);
+                print_op_result(cmd, r, v);
+        } else if (strcmp(cmd, "appendb") == 0) {
+                int r = sd_json_variant_append_arrayb(&v, SD_JSON_BUILD_VARIANT(e));
+                print_op_result(cmd, r, v);
+        } else {
+                int r = sd_json_variant_append_array(&v, e);
+                print_op_result(cmd, r, v);
+        }
+        sd_json_variant_unref(v);
+        sd_json_variant_unref(e);
+}
+
+/* sd_json_variant_filter() over a parsed object and a list of keys. */
+static void do_filter(char **argv, int argc) {
+        int rv;
+        sd_json_variant *v = argc >= 2 ? parse_arg(argv[1], &rv) : NULL;
+        int cnt = argc >= 3 ? (int) strtol(argv[2], NULL, 10) : 0;
+        char **l = calloc((size_t) cnt + 1, sizeof(char*));
+        if (!l)
+                exit(3);
+        int ok = argc >= 2 && rv >= 0;
+        for (int i = 0; i < cnt && ok; i++) {
+                if (3 + i >= argc) { ok = 0; break; }
+                l[i] = arg_bytes(argv[3 + i]);
+                if (!l[i]) { ok = 0; break; }
+        }
+        if (!ok)
+                printf("filter perr\n");
+        else {
+                int r = sd_json_variant_filter(&v, l);
+                print_op_result("filter", r, v);
+        }
+        for (int i = 0; i < cnt; i++)
+                free(l[i]);
+        free(l);
+        sd_json_variant_unref(v);
+}
+
 int main(void) {
         char *line = NULL;
         size_t cap = 0;
@@ -493,6 +684,18 @@ int main(void) {
                         do_tree_op(argv[0], argv[1]);
                 else if ((strcmp(argv[0], "equal") == 0 || strcmp(argv[0], "find") == 0) && argc >= 3)
                         do_pair_op(argv[0], argv[1], argv[2]);
+                else if (strcmp(argv[0], "set_field") == 0 && argc >= 4)
+                        do_set_field(argv[1], argv[2], argv[3]);
+                else if (strcmp(argv[0], "set_fieldb") == 0 && argc >= 4)
+                        do_set_fieldb(argv[1], argv[2], argv[3]);
+                else if (strncmp(argv[0], "set_field_", 10) == 0)
+                        do_set_field_typed(argv, argc);
+                else if ((strcmp(argv[0], "merge") == 0 || strcmp(argv[0], "mergeb") == 0) && argc >= 3)
+                        do_merge(argv[0], argv[1], argv[2]);
+                else if ((strcmp(argv[0], "append") == 0 || strcmp(argv[0], "append_nodup") == 0 || strcmp(argv[0], "appendb") == 0) && argc >= 3)
+                        do_append(argv[0], argv[1], argv[2]);
+                else if (strcmp(argv[0], "filter") == 0)
+                        do_filter(argv, argc);
                 else {
                         fprintf(stderr, "unknown command %s\n", argv[0]);
                         return 2;
