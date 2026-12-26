@@ -2259,6 +2259,169 @@ fn matches_upstream_on_framing() {
     oracle.compare("json framing", &commands, &ours);
 }
 
+// The json-util.c JSON-SEQ extractor `json_seq_extract()`, ported as
+// `sd_verified::json::seq_extract` (L1.7, issue #313): the oracle feeds a
+// byte buffer into the real v263 function in a loop (`seqextract`), and the
+// Rust does the same here.
+
+/// Our line for a `seqextract EOL BUFFER` command, matching the oracle:
+/// repeatedly extract a value from the front of the buffer until the
+/// extractor stops, then report the terminating code, the values and the
+/// unconsumed leftover.
+fn seqextract_line(eol: bool, buf: &[u8]) -> (String, String) {
+    let mut off = 0usize;
+    let mut term = 0i32;
+    let mut nok = 0usize;
+    let mut msgs = String::new();
+    loop {
+        let se = json::seq_extract(&buf[off..], 0, eol);
+        off += se.consumed;
+        match se.result {
+            Ok(Some(v)) => {
+                nok += 1;
+                let t = json::format(&v, 0).unwrap();
+                msgs.push(' ');
+                msgs.push_str(&lenhex(&t));
+            }
+            // End of stream, or (with eol false) an incomplete record: stop,
+            // term stays 0.
+            Ok(None) => break,
+            // A bad byte, embedded NUL or unparsable record: the negative
+            // errno that stopped the scan.
+            Err(code) => {
+                term = -code;
+                break;
+            }
+        }
+    }
+    let leftover = &buf[off..];
+    let command = format!("seqextract {} {}", u8::from(eol), hex(buf));
+    let ours = format!("seqextract r={term} n={nok}{msgs} leftover={}", lenhex(leftover));
+    (command, ours)
+}
+
+/// Record-separator-free whitespace, from `WHITESPACE` (`" \t\n\r"`) only, so
+/// that [`json::seq_extract`]'s empty-record test (which mirrors
+/// `strstrip()`) matches upstream.
+fn seq_ws(rng: &mut Rng, out: &mut Vec<u8>) {
+    if rng.chance(3) {
+        for _ in 0..1 + rng.below(3) {
+            out.extend_from_slice(rng.pick::<[u8]>(&[b" ", b"\t", b"\n", b"\r", b"  "]));
+        }
+    }
+}
+
+/// A JSON-SEQ buffer: a run of records each introduced by the `0x1E` record
+/// separator, with occasional whitespace padding, empty (whitespace-only)
+/// records, embedded NULs, unparsable records, and sometimes a bad leading
+/// byte or a trailing separator. Record bodies are real-free (see the tree
+/// ops) so a stored real never makes the formatted output differ from
+/// upstream (`docs/upstream-issues.md`, entry 40).
+fn gen_seq_buffer(rng: &mut Rng) -> Vec<u8> {
+    let mut buf = Vec::new();
+    // Now and then a byte where a record separator is expected: EBADMSG at once.
+    if rng.chance(12) {
+        buf.extend_from_slice(rng.pick::<[u8]>(&[b"x", b" ", b"\x00", b"{\"a\":1}", b"\x1f", b"\n"]));
+        return buf;
+    }
+    let n = rng.below(5);
+    for _ in 0..n {
+        buf.push(0x1e);
+        seq_ws(rng, &mut buf);
+        match rng.below(12) {
+            // An empty record (nothing, or only whitespace): skipped.
+            0 => {}
+            1 => buf.extend_from_slice(b"   "),
+            // An embedded NUL inside the record: EBADMSG.
+            2 if rng.chance(2) => buf.push(0x00),
+            // A record that does not parse: the parse error stops the scan.
+            3 if rng.chance(3) => {
+                buf.extend_from_slice(rng.pick::<[u8]>(&[b"{bad", b"1 2", b"[1,", b"}", b"nul", b"\"x", b"\x0b", b"\x0c"]));
+            }
+            // A parseable, real-free value.
+            _ => gen_plain(rng, 2, &mut buf),
+        }
+        seq_ws(rng, &mut buf);
+    }
+    // Sometimes a trailing separator (an empty final record).
+    if rng.chance(3) {
+        buf.push(0x1e);
+        seq_ws(rng, &mut buf);
+    }
+    buf
+}
+
+fn seq_cases(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+
+    // Generated buffers, each tried as the end of the stream and not.
+    for _ in 0..6000 {
+        let buf = gen_seq_buffer(rng);
+        for eol in [false, true] {
+            push_pair(&mut commands, &mut ours, seqextract_line(eol, &buf));
+        }
+    }
+
+    // Hand-written cases, one per behaviour.
+    let si = seqextract_line;
+    // The empty buffer: the last item, no value.
+    push_pair(&mut commands, &mut ours, si(true, b""));
+    push_pair(&mut commands, &mut ours, si(false, b""));
+    // One record: the last of the stream when eol, incomplete otherwise.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e{\"a\":1}"));
+    push_pair(&mut commands, &mut ours, si(false, b"\x1e{\"a\":1}"));
+    // A terminated record is extracted even when eol is false.
+    push_pair(&mut commands, &mut ours, si(false, b"\x1e{\"a\":1}\x1e"));
+    // Two records in a row.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e{\"a\":1}\x1e{\"b\":2}"));
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e1\x1e2\x1e3"));
+    // Empty records (nothing, or only whitespace) are skipped.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e\x1e{\"x\":1}"));
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e   \x1e1"));
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e"));
+    push_pair(&mut commands, &mut ours, si(false, b"\x1e"));
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e \t\n\r "));
+    // A byte where a record separator was expected: EBADMSG.
+    push_pair(&mut commands, &mut ours, si(true, b"garbage"));
+    push_pair(&mut commands, &mut ours, si(true, b"{\"a\":1}"));
+    // An embedded NUL inside a record: EBADMSG.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e{\"a\"\x00:1}"));
+    // Unparsable records: the parse error stops the scan.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e{bad"));
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e1 2"));
+    // A value, then a record that fails: the first comes out, the second stops.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e1\x1e{bad\x1e2"));
+    // A vertical tab is not WHITESPACE, so the record is not empty.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e\x0b"));
+    // Whitespace padding around values is ignored.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e 1 \x1e\t\"x\"\n"));
+    // A trailing separator: an empty final record.
+    push_pair(&mut commands, &mut ours, si(true, b"\x1e1\x1e"));
+    push_pair(&mut commands, &mut ours, si(false, b"\x1e1\x1e"));
+
+    (commands, ours)
+}
+
+#[test]
+fn matches_upstream_on_seq_extract() {
+    let Some(oracle) = BusOracle::json_from_env(0) else { return };
+    let mut rng = Rng(oracle.seed ^ 0x0003_1357);
+    let (commands, ours) = seq_cases(&mut rng);
+    // The corpus must reach each outcome.
+    let values = ours.iter().filter(|l| l.starts_with("seqextract r=0 ") && !l.contains(" n=0 ")).count();
+    let badmsg = ours.iter().filter(|l| l.starts_with("seqextract r=-74 ")).count();
+    let parse_err = ours.iter().filter(|l| l.starts_with("seqextract r=-22 ")).count();
+    let leftover = ours.iter().filter(|l| l.starts_with("seqextract ") && !l.ends_with("leftover=0:")).count();
+    let empty = ours.iter().filter(|l| l.as_str().contains(" n=0 ") && l.ends_with("leftover=0:")).count();
+    eprintln!(
+        "json seq_extract: {} cases; {values} with values / {badmsg} EBADMSG / {parse_err} EINVAL / {leftover} with leftover / {empty} empty",
+        commands.len(),
+    );
+    assert!(values > 0 && badmsg > 0 && parse_err > 0 && leftover > 0 && empty > 0, "seq_extract corpus missed a branch");
+    oracle.compare("json seq_extract", &commands, &ours);
+}
+
 /// Whether two values are the same, but for the last bits of a real.
 fn same(a: &Variant, b: &Variant) -> bool {
     match (a, b) {

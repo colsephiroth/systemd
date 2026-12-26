@@ -7791,7 +7791,7 @@ src/libsystemd/sd-json/json-util.c	json_dispatch_user_group_name	12	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_version	12	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_versions	13	not-started
 src/libsystemd/sd-json/json-util.c	json_dispatch_yes_no_string	19	tested	sd_verified::json::disp_yes_no_string	json_differential
-src/libsystemd/sd-json/json-util.c	json_seq_extract	46	not-started
+src/libsystemd/sd-json/json-util.c	json_seq_extract	46	tested	sd_verified::json::seq_extract	json_differential
 src/libsystemd/sd-json/json-util.c	json_variant_compare	78	not-started
 src/libsystemd/sd-json/json-util.c	json_variant_new_devnum	8	not-started
 src/libsystemd/sd-json/json-util.c	json_variant_new_fd_info	29	not-started
