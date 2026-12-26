@@ -101,6 +101,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 
 #include "sd-id128.h"
 #include "sd-json.h"
@@ -1017,7 +1018,14 @@ cleanup:
  *   dispatch r=<ret> <slot0> .. <slotN-1>
  *
  * where <ret> is the return value and each slot is formatted by its DISPCODE,
- * matching json_differential.rs. */
+ * matching json_differential.rs.
+ *
+ * The json-util.c dispatchers (L1.7, issue #313) add DISPCODEs: sne
+ * (string_non_empty, formatted like a string), lvl (log_level), af
+ * (address_family), ifi (ifindex) and yn (yes_no_string), each an int; jid
+ * (job_id), a uint32; and ba (byte_array_iovec), ub64 (unbase64_iovec),
+ * uhex (unhex_iovec) and uhex32 (unhex_iovec32), each an iovec formatted as
+ * "<len>:<hex of the bytes>". */
 
 typedef union {
         char *str;
@@ -1035,6 +1043,7 @@ typedef union {
         bool b;
         int in;
         uid_t uid;
+        struct iovec iov;
 } disp_slot;
 
 /* The callback for a DISPCODE, or NULL for "none"; *is_unsup / *is_var /
@@ -1061,6 +1070,17 @@ static sd_json_dispatch_callback_t disp_callback(const char *code, int *bad) {
         if (strcmp(code, "id128") == 0) return sd_json_dispatch_id128;
         if (strcmp(code, "uid") == 0)   return sd_json_dispatch_uid_gid;
         if (strcmp(code, "unsup") == 0) return sd_json_dispatch_unsupported;
+        /* json-util.c dispatchers (L1.7, issue #313). */
+        if (strcmp(code, "sne") == 0)    return json_dispatch_string_non_empty;
+        if (strcmp(code, "lvl") == 0)    return json_dispatch_log_level;
+        if (strcmp(code, "af") == 0)     return json_dispatch_address_family;
+        if (strcmp(code, "ifi") == 0)    return json_dispatch_ifindex;
+        if (strcmp(code, "jid") == 0)    return json_dispatch_job_id;
+        if (strcmp(code, "yn") == 0)     return json_dispatch_yes_no_string;
+        if (strcmp(code, "ba") == 0)     return json_dispatch_byte_array_iovec;
+        if (strcmp(code, "ub64") == 0)   return json_dispatch_unbase64_iovec;
+        if (strcmp(code, "uhex") == 0)   return json_dispatch_unhex_iovec;
+        if (strcmp(code, "uhex32") == 0) return json_dispatch_unhex_iovec32;
         if (strcmp(code, "none") == 0)  return NULL;
         *bad = 1;
         return NULL;
@@ -1107,7 +1127,19 @@ static void print_slot(const char *code, const disp_slot *s) {
                 for (int i = 0; i < 16; i++)
                         printf("%02x", s->id.bytes[i]);
         } else if (strcmp(code, "uid") == 0)   printf("%u", (unsigned) s->uid);
-        else putchar('-'); /* none / unsupported */
+        else if (strcmp(code, "sne") == 0) {
+                if (s->str) { putchar('x'); print_hex(s->str); }
+                else putchar('-');
+        } else if (strcmp(code, "lvl") == 0 || strcmp(code, "af") == 0 ||
+                   strcmp(code, "ifi") == 0 || strcmp(code, "yn") == 0)
+                printf("%d", s->in);
+        else if (strcmp(code, "jid") == 0)     printf("%" PRIu32, s->u32);
+        else if (strcmp(code, "ba") == 0 || strcmp(code, "ub64") == 0 ||
+                 strcmp(code, "uhex") == 0 || strcmp(code, "uhex32") == 0) {
+                printf("%zu:", s->iov.iov_len);
+                for (size_t i = 0; i < s->iov.iov_len; i++)
+                        printf("%02x", ((const unsigned char*) s->iov.iov_base)[i]);
+        } else putchar('-'); /* none / unsupported */
 }
 
 #define DISP_MAX 64
@@ -1200,10 +1232,13 @@ static void do_dispatch(char **argv, int argc) {
         /* Cleanup: const_string/variant_noref hold borrowed pointers;
          * string/variant own what they wrote. */
         for (int i = 0; i < n; i++) {
-                if (strcmp(codes[i], "s") == 0)
+                if (strcmp(codes[i], "s") == 0 || strcmp(codes[i], "sne") == 0)
                         free(slots[i].str);
                 else if (strcmp(codes[i], "var") == 0)
                         sd_json_variant_unref(slots[i].var);
+                else if (strcmp(codes[i], "ba") == 0 || strcmp(codes[i], "ub64") == 0 ||
+                         strcmp(codes[i], "uhex") == 0 || strcmp(codes[i], "uhex32") == 0)
+                        free(slots[i].iov.iov_base);
                 free(names[i]);
         }
         sd_json_variant_unref(v);

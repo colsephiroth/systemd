@@ -67,7 +67,7 @@
     clippy::ptr_arg
 )]
 
-use crate::ascii::{is_ws, starts_with};
+use crate::ascii::{eq_nocase, is_ws, starts_with};
 use crate::byte_order::all_distinct;
 use crate::byte_order::compare;
 #[cfg(verus_keep_ghost)]
@@ -4712,6 +4712,74 @@ pub const DISPATCH_REFUSE_NULL: u32 = 1 << 9;
 /// all-ones value.
 pub const DISPATCH_NULL_TO_ZERO: u32 = 1 << 10;
 
+/// `SD_JSON_RELAX`: slightly more relaxed validation (means different
+/// things for different json-util dispatchers: a zero interface index is
+/// allowed, `AF_UNSPEC` is allowed for an address family, a negative log
+/// level becomes `LOG_NULL`).
+pub const DISPATCH_RELAX: u32 = 1 << 6;
+
+// --- json-util dispatchers (L1.7, issue #313) ---
+//
+// The specialized `json_dispatch_*` callbacks of
+// `src/libsystemd/sd-json/json-util.c`, the pure, differential-testable
+// subset: each validates or decodes one field's value and writes a typed
+// [`Slot`], driven through [`dispatch`] exactly like the base dispatchers.
+// They are modelled with new [`Dispatcher`] variants and [`Slot::Iovec`];
+// `json_differential.rs` drives the real C ones through
+// `tools/oracle/json-oracle.c`'s `dispatch` command and compares every
+// byte.
+//
+// Scope: only the dispatchers whose validation uses primitives already in
+// `sd-verified` (the accessors, `unbase64`/`unhex`, `eq_nocase`) plus a
+// small local `parse_boolean`. Deferred (they need validators that live in
+// `sd-unit-file`, which `sd-verified` may not depend on, or kernel/syscall
+// state): `json_dispatch_const_path`/`path`/`strv_path` (`path_is_valid`,
+// `path_is_normalized`), `json_dispatch_const_filename`/`filename`
+// (`filename_is_valid`, the strict `string_is_safe` glob variant),
+// `json_dispatch_const_unit_name` (`unit_name_is_valid`),
+// `json_dispatch_const_user_group_name`/`user_group_name`
+// (`valid_user_group_name`), `json_dispatch_const_version`/`version`/
+// `versions` (`version_is_valid`, not ported anywhere yet),
+// `json_dispatch_http_url`/`http_urls` (`http_url_is_valid`),
+// `json_dispatch_strv_environment` (`env_assignment_is_valid`),
+// `json_dispatch_access_mode` (`parse_mode`, the octal `safe_atou` chain),
+// `json_dispatch_in_addr`/`in6_addr`/`in_addr_data` (`in_addr_from_string`,
+// an inet_pton port), `json_variant_compare` and `json_seq_extract` (pure
+// but each needs its own non-dispatch oracle command), and the
+// syscall/kernel-struct ones (`devnum`, `dual_timestamp`, `pidref`, the
+// `json_variant_new_*` constructors, `json_variant_write_file_at`).
+
+/// `parse_boolean()`: the boolean a yes/no string stands for, case
+/// ignored, or `None`. Ported here (not reachable from `sd-verified`
+/// through `sd-unit-file`) so [`run_dispatcher`]'s `YesNoString` arm can
+/// use it.
+// port: src/basic/parse-util.c parse_boolean tested=json_differential
+fn parse_boolean(s: &[u8]) -> (r: Option<bool>) {
+    if eq_nocase(s, &[b'1']) || eq_nocase(s, &[b'y', b'e', b's']) || eq_nocase(s, &[b'y'])
+        || eq_nocase(s, &[b't', b'r', b'u', b'e']) || eq_nocase(s, &[b't'])
+        || eq_nocase(s, &[b'o', b'n']) {
+        Some(true)
+    } else if eq_nocase(s, &[b'0']) || eq_nocase(s, &[b'n', b'o']) || eq_nocase(s, &[b'n'])
+        || eq_nocase(s, &[b'f', b'a', b'l', b's', b'e']) || eq_nocase(s, &[b'f'])
+        || eq_nocase(s, &[b'o', b'f', b'f']) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `AF_UNSPEC`, `AF_INET`, `AF_INET6` on Linux (the values
+/// `json_dispatch_address_family()` accepts).
+const AF_UNSPEC: i32 = 0;
+const AF_INET: i32 = 2;
+const AF_INET6: i32 = 10;
+
+/// `LOG_INFO`, `LOG_NULL` and `LOG_DEBUG` (`log_level_is_valid()` accepts
+/// `0..=LOG_DEBUG`).
+const LOG_INFO: i32 = 6;
+const LOG_NULL: i32 = -1;
+const LOG_DEBUG: i32 = 7;
+
 /// The per-type callback a field's value goes through, one for each
 /// `sd_json_dispatch_*` dispatcher ported.
 #[verifier::external_derive]
@@ -4749,6 +4817,27 @@ pub enum Dispatcher {
     UidGid,
     /// `sd_json_dispatch_unsupported()`: always `EINVAL`.
     Unsupported,
+    /// `json_dispatch_string_non_empty()`: a string, with the empty string
+    /// (and null) mapped to a `NULL` pointer.
+    StringNonEmpty,
+    /// `json_dispatch_log_level()`.
+    LogLevel,
+    /// `json_dispatch_address_family()`.
+    AddressFamily,
+    /// `json_dispatch_ifindex()`.
+    Ifindex,
+    /// `json_dispatch_job_id()`.
+    JobId,
+    /// `json_dispatch_yes_no_string()`.
+    YesNoString,
+    /// `json_dispatch_byte_array_iovec()`.
+    ByteArrayIovec,
+    /// `json_dispatch_unbase64_iovec()`.
+    Unbase64Iovec,
+    /// `json_dispatch_unhex_iovec()`.
+    UnhexIovec,
+    /// `json_dispatch_unhex_iovec32()`.
+    UnhexIovec32,
 }
 
 /// One field of a dispatch table (`sd_json_dispatch_field`): the key name
@@ -4788,6 +4877,11 @@ pub enum Slot {
     Id128([u8; 16]),
     /// variant / variant_noref: the stored value, or null.
     Var(Option<Variant>),
+    /// the iovec dispatchers (`byte_array_iovec`, `unbase64_iovec`,
+    /// `unhex_iovec`, `unhex_iovec32`): the decoded bytes. An empty vector
+    /// models both a null-mapped `iovec_done()` (base `NULL`, len 0) and an
+    /// empty result, which print alike.
+    Iovec(Vec<u8>),
     /// a field with no callback, or `unsupported`: nothing observable.
     Unit,
 }
@@ -5017,6 +5111,243 @@ fn done_or_fail(r: Result<Slot, i32>) -> (o: DispResult) {
     }
 }
 
+/// `json_dispatch_string_non_empty()`: a string (null and non-string as in
+/// `sd_json_dispatch_string()`), with the empty string mapped to a `NULL`
+/// pointer like a null value.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_string_non_empty tested=json_differential
+fn disp_string_non_empty(value: &Variant, _flags: u32) -> (r: Result<Slot, i32>) {
+    if value.is_null() {
+        return Ok(Slot::Str(None));
+    }
+    match value.string() {
+        None => Err(EINVAL),
+        Some(s) => if s.len() == 0 {
+            Ok(Slot::Str(None))
+        } else {
+            Ok(Slot::Str(Some(to_vec(s))))
+        },
+    }
+}
+
+/// `json_dispatch_log_level()`: null is `EINVAL` under `SD_JSON_STRICT`,
+/// else `LOG_NULL` (relaxed) or `LOG_INFO`; otherwise an `int` that a
+/// relaxed negative maps to `LOG_NULL`, and which must be a valid log
+/// level.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_log_level tested=json_differential
+// port: src/basic/syslog-util.c log_level_is_valid tested=json_differential
+fn disp_log_level(value: &Variant, flags: u32) -> (r: Result<i32, i32>)
+    ensures
+        r matches Ok(t) ==> t == LOG_NULL || (0 <= t <= LOG_DEBUG),
+{
+    if value.is_null() {
+        if flags & DISPATCH_STRICT != 0 {
+            return Err(EINVAL);
+        }
+        return Ok(if flags & DISPATCH_RELAX != 0 { LOG_NULL } else { LOG_INFO });
+    }
+    match disp_int32(value, flags) {
+        Err(e) => Err(e),
+        Ok(i) => {
+            let t = i as i32;
+            if flags & DISPATCH_RELAX != 0 && t < 0 {
+                Ok(LOG_NULL)
+            } else if !(t >= 0 && t <= LOG_DEBUG) {
+                Err(EINVAL)
+            } else {
+                Ok(t)
+            }
+        },
+    }
+}
+
+/// `json_dispatch_ifindex()`: null is zero; otherwise an `int` that must be
+/// at least 1 (or 0 under `SD_JSON_RELAX`).
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_ifindex tested=json_differential
+fn disp_ifindex(value: &Variant, flags: u32) -> (r: Result<i32, i32>)
+    ensures
+        r matches Ok(t) ==> t >= 0,
+{
+    if value.is_null() {
+        return Ok(0);
+    }
+    match disp_int32(value, flags) {
+        Err(e) => Err(e),
+        Ok(i) => {
+            let t = i as i32;
+            let min = if flags & DISPATCH_RELAX != 0 { 0 } else { 1 };
+            if t < min {
+                Err(EINVAL)
+            } else {
+                Ok(t)
+            }
+        },
+    }
+}
+
+/// `json_dispatch_address_family()`: a negative value is `EINVAL`, null is
+/// `AF_UNSPEC`; the result must be `AF_INET` or `AF_INET6` (or `AF_UNSPEC`
+/// under `SD_JSON_RELAX`), else `ERANGE`.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_address_family tested=json_differential
+fn disp_address_family(value: &Variant, flags: u32) -> (r: Result<i32, i32>)
+    ensures
+        r matches Ok(k) ==> k == AF_INET || k == AF_INET6 || k == AF_UNSPEC,
+{
+    if value.is_negative() {
+        return Err(EINVAL);
+    }
+    let k = if value.is_null() {
+        AF_UNSPEC
+    } else {
+        match disp_int32(value, flags) {
+            Err(e) => return Err(e),
+            Ok(i) => i as i32,
+        }
+    };
+    if k == AF_INET || k == AF_INET6 || (flags & DISPATCH_RELAX != 0 && k == AF_UNSPEC) {
+        Ok(k)
+    } else {
+        Err(ERANGE)
+    }
+}
+
+/// `json_dispatch_job_id()`: null is zero; otherwise a `uint32` that must
+/// be non-zero.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_job_id tested=json_differential
+fn disp_job_id(value: &Variant, flags: u32) -> (r: Result<u64, i32>) {
+    if value.is_null() {
+        return Ok(0);
+    }
+    match disp_uint32(value, flags) {
+        Err(e) => Err(e),
+        Ok(k) => if k == 0 {
+            Err(EINVAL)
+        } else {
+            Ok(k)
+        },
+    }
+}
+
+/// `json_dispatch_yes_no_string()`: a boolean string as a tristate: null is
+/// `-1`, a non-string or an unparseable string is `EINVAL`, otherwise the
+/// parsed boolean (1 or 0).
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_yes_no_string tested=json_differential
+fn disp_yes_no_string(value: &Variant, _flags: u32) -> (r: Result<i32, i32>)
+    ensures
+        r matches Ok(t) ==> t == -1 || t == 0 || t == 1,
+{
+    if value.is_null() {
+        return Ok(-1);
+    }
+    match value.string() {
+        None => Err(EINVAL),
+        Some(s) => match parse_boolean(s) {
+            None => Err(EINVAL),
+            Some(true) => Ok(1),
+            Some(false) => Ok(0),
+        },
+    }
+}
+
+/// `json_dispatch_byte_array_iovec()`: null is an empty iovec; otherwise an
+/// array whose every element is an unsigned integer in `0..=255`.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_byte_array_iovec tested=json_differential
+fn disp_byte_array_iovec(value: &Variant, _flags: u32) -> (r: Result<Slot, i32>)
+    ensures
+        r matches Err(e) ==> e == EINVAL,
+{
+    if value.is_null() {
+        return Ok(Slot::Iovec(Vec::new()));
+    }
+    match value {
+        Variant::Array(e) => {
+            let n = e.len();
+            let mut out: Vec<u8> = Vec::new();
+            let mut i = 0;
+            while i < n
+                invariant
+                    i <= n,
+                    n == e.len(),
+                decreases n - i,
+            {
+                if !e[i].is_unsigned() {
+                    return Err(EINVAL);
+                }
+                let b = e[i].unsigned();
+                if b > 0xff {
+                    return Err(EINVAL);
+                }
+                out.push(b as u8);
+                i += 1;
+            }
+            Ok(Slot::Iovec(out))
+        },
+        _ => Err(EINVAL),
+    }
+}
+
+/// `json_dispatch_unhex_iovec()`: null is an empty iovec; a non-string is
+/// `EINVAL`; otherwise the bytes of the hex string
+/// (`sd_json_variant_unhex()`).
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_unhex_iovec tested=json_differential
+fn disp_unhex_iovec(value: &Variant, _flags: u32) -> (r: Result<Slot, i32>)
+    ensures
+        r matches Err(e) ==> e == EINVAL || e == EPIPE,
+{
+    if value.is_null() {
+        return Ok(Slot::Iovec(Vec::new()));
+    }
+    if !value.is_string() {
+        return Err(EINVAL);
+    }
+    match value.unhex() {
+        Ok(buf) => Ok(Slot::Iovec(buf)),
+        Err(e) => Err(e),
+    }
+}
+
+/// `json_dispatch_unhex_iovec32()`: like `unhex_iovec`, but the result must
+/// be exactly 32 bytes.
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_unhex_iovec32 tested=json_differential
+fn disp_unhex_iovec32(value: &Variant, flags: u32) -> (r: Result<Slot, i32>)
+    ensures
+        r matches Err(e) ==> e == EINVAL || e == EPIPE,
+{
+    if value.is_null() {
+        return Ok(Slot::Iovec(Vec::new()));
+    }
+    match disp_unhex_iovec(value, flags) {
+        Err(e) => Err(e),
+        Ok(slot) => match slot {
+            Slot::Iovec(buf) => if buf.len() == 32 {
+                Ok(Slot::Iovec(buf))
+            } else {
+                Err(EINVAL)
+            },
+            _ => Err(EINVAL),
+        },
+    }
+}
+
+/// `json_dispatch_unbase64_iovec()`: null is an empty iovec; a non-string
+/// is `EINVAL`; otherwise the bytes of the Base64 string
+/// (`sd_json_variant_unbase64()`).
+// port: src/libsystemd/sd-json/json-util.c json_dispatch_unbase64_iovec tested=json_differential
+fn disp_unbase64_iovec(value: &Variant, _flags: u32) -> (r: Result<Slot, i32>)
+    ensures
+        r matches Err(e) ==> e == EINVAL || e == EPIPE || e == ENAMETOOLONG,
+{
+    if value.is_null() {
+        return Ok(Slot::Iovec(Vec::new()));
+    }
+    if !value.is_string() {
+        return Err(EINVAL);
+    }
+    match value.unbase64() {
+        Ok(buf) => Ok(Slot::Iovec(buf)),
+        Err(e) => Err(e),
+    }
+}
+
 /// Run one dispatcher over a value, as its C callback would, returning the
 /// C `int` outcome and the slot it writes. The simple dispatchers are
 /// handled inline here.
@@ -5110,6 +5441,31 @@ fn run_dispatcher(d: Dispatcher, value: &Variant, flags: u32) -> (r: DispResult)
             Err(e) => Err(e),
         }),
         Dispatcher::Unsupported => DispResult::Fail(EINVAL),
+        Dispatcher::StringNonEmpty => done_or_fail(disp_string_non_empty(value, flags)),
+        Dispatcher::LogLevel => done_or_fail(match disp_log_level(value, flags) {
+            Ok(t) => Ok(Slot::Int(t)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::AddressFamily => done_or_fail(match disp_address_family(value, flags) {
+            Ok(t) => Ok(Slot::Int(t)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::Ifindex => done_or_fail(match disp_ifindex(value, flags) {
+            Ok(t) => Ok(Slot::Int(t)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::JobId => done_or_fail(match disp_job_id(value, flags) {
+            Ok(k) => Ok(Slot::U64(k)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::YesNoString => done_or_fail(match disp_yes_no_string(value, flags) {
+            Ok(t) => Ok(Slot::Int(t)),
+            Err(e) => Err(e),
+        }),
+        Dispatcher::ByteArrayIovec => done_or_fail(disp_byte_array_iovec(value, flags)),
+        Dispatcher::Unbase64Iovec => done_or_fail(disp_unbase64_iovec(value, flags)),
+        Dispatcher::UnhexIovec => done_or_fail(disp_unhex_iovec(value, flags)),
+        Dispatcher::UnhexIovec32 => done_or_fail(disp_unhex_iovec32(value, flags)),
     }
 }
 
@@ -5135,6 +5491,16 @@ fn init_slot(d: Option<Dispatcher>) -> (r: Slot) {
         Some(Dispatcher::Variant) => Slot::Var(None),
         Some(Dispatcher::VariantNoref) => Slot::Var(None),
         Some(Dispatcher::Unsupported) => Slot::Unit,
+        Some(Dispatcher::StringNonEmpty) => Slot::Str(None),
+        Some(Dispatcher::LogLevel) => Slot::Int(0),
+        Some(Dispatcher::AddressFamily) => Slot::Int(0),
+        Some(Dispatcher::Ifindex) => Slot::Int(0),
+        Some(Dispatcher::JobId) => Slot::U64(0),
+        Some(Dispatcher::YesNoString) => Slot::Int(0),
+        Some(Dispatcher::ByteArrayIovec) => Slot::Iovec(Vec::new()),
+        Some(Dispatcher::Unbase64Iovec) => Slot::Iovec(Vec::new()),
+        Some(Dispatcher::UnhexIovec) => Slot::Iovec(Vec::new()),
+        Some(Dispatcher::UnhexIovec32) => Slot::Iovec(Vec::new()),
         None => Slot::Unit,
     }
 }
@@ -5412,6 +5778,75 @@ mod tests {
             String::from_utf8(format(&v, FORMAT_PRETTY).unwrap()).unwrap(),
             "{\n\t\"a\" : [\n\t\t1,\n\t\t{}\n\t],\n\t\"b\" : \"x\"\n}\n"
         );
+    }
+
+    /// The json-util dispatchers (L1.7, issue #313) driven through the
+    /// public `dispatch()` over a one-field object `{"a": …}`. The oracle
+    /// (`json_differential.rs`) is the real comparison; this pins the main
+    /// branches without a v263 build.
+    #[test]
+    fn json_util_dispatchers() {
+        // (handled-count-or-errno, Debug of the slot) for field "a".
+        let run = |obj: &str, d: Dispatcher, flags: u32| -> (Result<i32, i32>, String) {
+            let v = parse(obj.as_bytes(), 0).result.unwrap();
+            let table =
+                vec![DispatchField { name: b"a".to_vec(), typ: None, dispatcher: Some(d), flags: 0 }];
+            let out = dispatch(&v, &table, flags);
+            (out.result, format!("{:?}", out.slots[0]))
+        };
+        let slot = |s: Slot| format!("{s:?}");
+
+        // string_non_empty: non-empty kept; empty and null -> NULL; non-string -> EINVAL.
+        assert_eq!(run("{\"a\":\"hi\"}", Dispatcher::StringNonEmpty, 0), (Ok(1), slot(Slot::Str(Some(b"hi".to_vec())))));
+        assert_eq!(run("{\"a\":\"\"}", Dispatcher::StringNonEmpty, 0), (Ok(1), slot(Slot::Str(None))));
+        assert_eq!(run("{\"a\":null}", Dispatcher::StringNonEmpty, 0), (Ok(1), slot(Slot::Str(None))));
+        assert_eq!(run("{\"a\":5}", Dispatcher::StringNonEmpty, 0).0, Err(EINVAL));
+
+        // log_level: valid, out of range, null default/relax/strict.
+        assert_eq!(run("{\"a\":5}", Dispatcher::LogLevel, 0), (Ok(1), slot(Slot::Int(5))));
+        assert_eq!(run("{\"a\":8}", Dispatcher::LogLevel, 0).0, Err(EINVAL));
+        assert_eq!(run("{\"a\":null}", Dispatcher::LogLevel, 0), (Ok(1), slot(Slot::Int(6))));
+        assert_eq!(run("{\"a\":null}", Dispatcher::LogLevel, DISPATCH_RELAX), (Ok(1), slot(Slot::Int(-1))));
+        assert_eq!(run("{\"a\":-3}", Dispatcher::LogLevel, DISPATCH_RELAX), (Ok(1), slot(Slot::Int(-1))));
+        assert_eq!(run("{\"a\":null}", Dispatcher::LogLevel, DISPATCH_STRICT).0, Err(EINVAL));
+
+        // address_family.
+        assert_eq!(run("{\"a\":2}", Dispatcher::AddressFamily, 0), (Ok(1), slot(Slot::Int(2))));
+        assert_eq!(run("{\"a\":10}", Dispatcher::AddressFamily, 0), (Ok(1), slot(Slot::Int(10))));
+        assert_eq!(run("{\"a\":0}", Dispatcher::AddressFamily, 0).0, Err(ERANGE));
+        assert_eq!(run("{\"a\":0}", Dispatcher::AddressFamily, DISPATCH_RELAX), (Ok(1), slot(Slot::Int(0))));
+        assert_eq!(run("{\"a\":-1}", Dispatcher::AddressFamily, 0).0, Err(EINVAL));
+
+        // ifindex.
+        assert_eq!(run("{\"a\":3}", Dispatcher::Ifindex, 0), (Ok(1), slot(Slot::Int(3))));
+        assert_eq!(run("{\"a\":0}", Dispatcher::Ifindex, 0).0, Err(EINVAL));
+        assert_eq!(run("{\"a\":0}", Dispatcher::Ifindex, DISPATCH_RELAX), (Ok(1), slot(Slot::Int(0))));
+
+        // job_id.
+        assert_eq!(run("{\"a\":7}", Dispatcher::JobId, 0), (Ok(1), slot(Slot::U64(7))));
+        assert_eq!(run("{\"a\":0}", Dispatcher::JobId, 0).0, Err(EINVAL));
+        assert_eq!(run("{\"a\":null}", Dispatcher::JobId, 0), (Ok(1), slot(Slot::U64(0))));
+
+        // yes_no_string.
+        assert_eq!(run("{\"a\":\"yes\"}", Dispatcher::YesNoString, 0), (Ok(1), slot(Slot::Int(1))));
+        assert_eq!(run("{\"a\":\"off\"}", Dispatcher::YesNoString, 0), (Ok(1), slot(Slot::Int(0))));
+        assert_eq!(run("{\"a\":\"maybe\"}", Dispatcher::YesNoString, 0).0, Err(EINVAL));
+        assert_eq!(run("{\"a\":null}", Dispatcher::YesNoString, 0), (Ok(1), slot(Slot::Int(-1))));
+
+        // byte_array_iovec.
+        assert_eq!(run("{\"a\":[1,2,255]}", Dispatcher::ByteArrayIovec, 0), (Ok(1), slot(Slot::Iovec(vec![1, 2, 255]))));
+        assert_eq!(run("{\"a\":[256]}", Dispatcher::ByteArrayIovec, 0).0, Err(EINVAL));
+        assert_eq!(run("{\"a\":null}", Dispatcher::ByteArrayIovec, 0), (Ok(1), slot(Slot::Iovec(Vec::new()))));
+
+        // unhex / unbase64 iovecs.
+        assert_eq!(
+            run("{\"a\":\"deadbeef\"}", Dispatcher::UnhexIovec, 0),
+            (Ok(1), slot(Slot::Iovec(vec![0xde, 0xad, 0xbe, 0xef])))
+        );
+        assert_eq!(run("{\"a\":\"abc\"}", Dispatcher::UnhexIovec, 0).0, Err(EPIPE));
+        assert_eq!(run("{\"a\":\"deadbeef\"}", Dispatcher::UnhexIovec32, 0).0, Err(EINVAL));
+        assert_eq!(run("{\"a\":\"aGVsbG8=\"}", Dispatcher::Unbase64Iovec, 0), (Ok(1), slot(Slot::Iovec(b"hello".to_vec()))));
+        assert_eq!(run("{\"a\":\"!!!!\"}", Dispatcher::Unbase64Iovec, 0).0, Err(EINVAL));
     }
 
     fn nested(open: &str, close: &str, n: usize) -> Vec<u8> {
