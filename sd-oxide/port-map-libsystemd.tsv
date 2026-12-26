@@ -4625,8 +4625,8 @@ src/libsystemd/sd-json/sd-json.c	json_variant_set	41	not-started
 src/libsystemd/sd-json/sd-json.c	json_variant_set_source	39	not-started
 src/libsystemd/sd-json/sd-json.c	json_variant_size	25	not-started
 src/libsystemd/sd-json/sd-json.c	print_source	40	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_build	8	not-started
-src/libsystemd/sd-json/sd-json.c	sd_json_buildv	1151	not-started
+src/libsystemd/sd-json/sd-json.c	sd_json_build	8	partial	sd_verified::json::Variant::build
+src/libsystemd/sd-json/sd-json.c	sd_json_buildv	1151	partial	sd_verified::json::Variant::build
 src/libsystemd/sd-json/sd-json.c	sd_json_dispatch	7	not-started
 src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_const_string	15	not-started
 src/libsystemd/sd-json/sd-json.c	sd_json_dispatch_double	15	not-started

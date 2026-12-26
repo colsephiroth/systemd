@@ -43,7 +43,7 @@ RUN printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "$
  && pacman -Syyuu --noconfirm --needed \
       base-devel ca-certificates curl git unzip jq rsync less \
       python meson ninja gperf python-jinja python-pyelftools \
-      acl audit cryptsetup kmod libcap libelf libgcrypt libseccomp \
+      acl audit cryptsetup kmod libcap libelf libffi libgcrypt libseccomp \
       libxcrypt lz4 openssl pam pcre2 util-linux xz zstd \
       rust \
       mkosi qemu-base edk2-ovmf virtiofsd swtpm dosfstools mtools \

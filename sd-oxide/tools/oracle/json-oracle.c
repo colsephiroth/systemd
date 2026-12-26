@@ -84,6 +84,7 @@
  */
 
 #include <errno.h>
+#include <ffi.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -648,6 +649,259 @@ static void do_filter(char **argv, int argc) {
         sd_json_variant_unref(v);
 }
 
+/* --- sd_json_build() / sd_json_buildv() via a libffi-built va_list ---
+ *
+ * The build program is given as whitespace-separated tokens after "build",
+ * each a SD_JSON_BUILD_* command with its payload inline (no spaces):
+ *
+ *   l:HEX / l:-     LITERAL (HEX a JSON text; "-" is a NULL pointer)
+ *   s:HEX / s:-     STRING  ("-" a NULL pointer)
+ *   i:DEC           INTEGER
+ *   u:DEC           UNSIGNED
+ *   r:BITS16        REAL, the 16 hex digits of the double's bits
+ *   b:0 / b:1       BOOLEAN
+ *   nul             NULL
+ *   v:HEX / v:-     VARIANT, HEX a JSON text parsed into a variant ("-" NULL)
+ *   [  ]  {  }      ARRAY_BEGIN / ARRAY_END / OBJECT_BEGIN / OBJECT_END
+ *   p:HEX / p:-     PAIR (an object key; "-" a NULL pointer)
+ *   c:B:HEX/c:B:-   PAIR_CONDITION, B the 0/1 flag, then the key
+ *   V:N:H1:..:HN    STRV, N strings each as hex (empty allowed)
+ *   64:HEX 32:HEX   BASE64 / BASE32HEX (HEX length-delimited, NUL ok)
+ *   hx:HEX oc:HEX   HEX / OCTESCAPE
+ *   ba:HEX          BYTE_ARRAY
+ *   id:HEX32        ID128 (16 bytes)
+ *   uu:HEX32        UUID (16 bytes)
+ *
+ * The real C va_list is assembled with ffi_prep_cif_var()/ffi_call() over
+ * sd_json_build(ret, ...): each command is passed as the enum int followed
+ * by its payload arguments, with the default argument promotions (int,
+ * int64_t, uint64_t, double, pointer, size_t) libffi needs for a variadic
+ * call. The answer is print_op_result()'s "build r=<status>[ <len>:<hex>]".
+ */
+
+#define JB_MAX_ARGS 8192
+#define JB_MAX_ID 1024
+#define JB_MAX_OWN 4096
+
+typedef union {
+        int i;
+        int64_t i64;
+        uint64_t u64;
+        double d;
+        void *p;
+        size_t sz;
+} jb_slot;
+
+typedef struct {
+        ffi_type *atypes[JB_MAX_ARGS];
+        void *avalues[JB_MAX_ARGS];
+        jb_slot slots[JB_MAX_ARGS];
+        size_t na;
+
+        sd_id128_t ids[JB_MAX_ID];
+        size_t nid;
+
+        void *own[JB_MAX_OWN];       /* malloc'd buffers to free */
+        size_t nown;
+        char **strvs[JB_MAX_OWN];    /* strv arrays (and their elements) to free */
+        size_t nstrv;
+        sd_json_variant *vars[JB_MAX_OWN]; /* variant refs to drop */
+        size_t nvar;
+
+        int overflow;
+} jb_state;
+
+static void jb_push(jb_state *S, ffi_type *t) {
+        if (S->na >= JB_MAX_ARGS) { S->overflow = 1; return; }
+        S->atypes[S->na] = t;
+        S->avalues[S->na] = &S->slots[S->na];
+        S->na++;
+}
+static void jb_int(jb_state *S, int v)      { size_t k = S->na; jb_push(S, &ffi_type_sint);   if (!S->overflow) S->slots[k].i = v; }
+static void jb_i64(jb_state *S, int64_t v)  { size_t k = S->na; jb_push(S, &ffi_type_sint64); if (!S->overflow) S->slots[k].i64 = v; }
+static void jb_u64(jb_state *S, uint64_t v) { size_t k = S->na; jb_push(S, &ffi_type_uint64); if (!S->overflow) S->slots[k].u64 = v; }
+static void jb_dbl(jb_state *S, double v)   { size_t k = S->na; jb_push(S, &ffi_type_double); if (!S->overflow) S->slots[k].d = v; }
+static void jb_ptr(jb_state *S, void *v)    { size_t k = S->na; jb_push(S, &ffi_type_pointer);if (!S->overflow) S->slots[k].p = v; }
+static void jb_sz(jb_state *S, size_t v)    { size_t k = S->na; jb_push(S, &ffi_type_uint64); if (!S->overflow) S->slots[k].sz = v; }
+
+/* Decode a run of HEX of length len into a malloc'd, NUL-terminated
+ * buffer; *ret_n is the byte length. Not tracked. */
+static char *jb_hex_raw(const char *hexd, size_t len, size_t *ret_n) {
+        size_t n = len / 2;
+        char *out = malloc(n + 1);
+        if (!out) exit(3);
+        for (size_t i = 0; i < n; i++)
+                out[i] = (char) (unhex(hexd[2*i]) << 4 | unhex(hexd[2*i + 1]));
+        out[n] = 0;
+        if (ret_n) *ret_n = n;
+        return out;
+}
+
+/* Decode HEX into a malloc'd, NUL-terminated buffer; *ret_n is the byte
+ * length. "-" (or NULL) returns NULL. Tracked for freeing. */
+static char *jb_hex(jb_state *S, const char *hexd, size_t *ret_n) {
+        if (!hexd || (hexd[0] == '-' && hexd[1] == 0)) {
+                if (ret_n) *ret_n = 0;
+                return NULL;
+        }
+        char *out = jb_hex_raw(hexd, strlen(hexd), ret_n);
+        if (S->nown < JB_MAX_OWN) S->own[S->nown++] = out; else S->overflow = 1;
+        return out;
+}
+
+/* Append the ffi arguments for one build token. Returns 0 on success, -1 on
+ * a token that cannot be parsed. */
+static int jb_token(jb_state *S, char *tok) {
+        if (strcmp(tok, "[") == 0) { jb_int(S, _SD_JSON_BUILD_ARRAY_BEGIN);  return 0; }
+        if (strcmp(tok, "]") == 0) { jb_int(S, _SD_JSON_BUILD_ARRAY_END);    return 0; }
+        if (strcmp(tok, "{") == 0) { jb_int(S, _SD_JSON_BUILD_OBJECT_BEGIN); return 0; }
+        if (strcmp(tok, "}") == 0) { jb_int(S, _SD_JSON_BUILD_OBJECT_END);   return 0; }
+        if (strcmp(tok, "nul") == 0) { jb_int(S, _SD_JSON_BUILD_NULL);       return 0; }
+
+        char *colon = strchr(tok, ':');
+        if (!colon)
+                return -1;
+        *colon = 0;
+        char *rest = colon + 1;
+
+        if (strcmp(tok, "i") == 0) {
+                jb_int(S, _SD_JSON_BUILD_INTEGER);
+                jb_i64(S, (int64_t) strtoll(rest, NULL, 10));
+        } else if (strcmp(tok, "u") == 0) {
+                jb_int(S, _SD_JSON_BUILD_UNSIGNED);
+                jb_u64(S, (uint64_t) strtoull(rest, NULL, 10));
+        } else if (strcmp(tok, "r") == 0) {
+                uint64_t bits = strtoull(rest, NULL, 16);
+                double d;
+                memcpy(&d, &bits, sizeof d);
+                jb_int(S, _SD_JSON_BUILD_REAL);
+                jb_dbl(S, d);
+        } else if (strcmp(tok, "b") == 0) {
+                jb_int(S, _SD_JSON_BUILD_BOOLEAN);
+                jb_int(S, (int) strtol(rest, NULL, 10));
+        } else if (strcmp(tok, "s") == 0) {
+                jb_int(S, _SD_JSON_BUILD_STRING);
+                jb_ptr(S, jb_hex(S, rest, NULL));
+        } else if (strcmp(tok, "l") == 0) {
+                jb_int(S, _SD_JSON_BUILD_LITERAL);
+                jb_ptr(S, jb_hex(S, rest, NULL));
+        } else if (strcmp(tok, "p") == 0) {
+                jb_int(S, _SD_JSON_BUILD_PAIR);
+                jb_ptr(S, jb_hex(S, rest, NULL));
+        } else if (strcmp(tok, "v") == 0) {
+                sd_json_variant *w = NULL;
+                if (!(rest[0] == '-' && rest[1] == 0)) {
+                        size_t n = 0;
+                        char *b = jb_hex(S, rest, &n);
+                        int r = sd_json_parse(b, 0, &w, NULL, NULL);
+                        if (r < 0)
+                                return -1; /* generator only emits parseable variants */
+                        if (S->nvar < JB_MAX_OWN) S->vars[S->nvar++] = w; else S->overflow = 1;
+                }
+                jb_int(S, _SD_JSON_BUILD_VARIANT);
+                jb_ptr(S, w);
+        } else if (strcmp(tok, "c") == 0) {
+                /* rest is "B:KEY" */
+                char *c2 = strchr(rest, ':');
+                if (!c2) return -1;
+                *c2 = 0;
+                int flag = (int) strtol(rest, NULL, 10);
+                char *key = c2 + 1;
+                jb_int(S, _SD_JSON_BUILD_PAIR_CONDITION);
+                jb_int(S, flag);
+                jb_ptr(S, jb_hex(S, key, NULL));
+        } else if (strcmp(tok, "V") == 0) {
+                /* rest is "N:H1:..:HN"; fields may be empty, so walk by hand
+                 * (strtok would collapse empty gaps). */
+                char *p = rest;
+                char *c2 = strchr(p, ':');
+                int cnt;
+                if (c2) { *c2 = 0; cnt = (int) strtol(p, NULL, 10); p = c2 + 1; }
+                else    { cnt = (int) strtol(p, NULL, 10); p = NULL; }
+                char **l = calloc((size_t) cnt + 1, sizeof(char*));
+                if (!l) exit(3);
+                for (int i = 0; i < cnt; i++) {
+                        size_t flen;
+                        char *end;
+                        if (!p) { l[i] = jb_hex_raw("", 0, NULL); continue; }
+                        end = strchr(p, ':');
+                        flen = end ? (size_t) (end - p) : strlen(p);
+                        l[i] = jb_hex_raw(p, flen, NULL);
+                        p = end ? end + 1 : NULL;
+                }
+                if (S->nstrv < JB_MAX_OWN) S->strvs[S->nstrv++] = l; else S->overflow = 1;
+                jb_int(S, _SD_JSON_BUILD_STRV);
+                jb_ptr(S, l);
+        } else if (strcmp(tok, "64") == 0 || strcmp(tok, "32") == 0 ||
+                   strcmp(tok, "hx") == 0 || strcmp(tok, "oc") == 0 || strcmp(tok, "ba") == 0) {
+                size_t n = 0;
+                char *b = jb_hex(S, rest, &n);
+                int cmd = strcmp(tok, "64") == 0 ? _SD_JSON_BUILD_BASE64 :
+                          strcmp(tok, "32") == 0 ? _SD_JSON_BUILD_BASE32HEX :
+                          strcmp(tok, "hx") == 0 ? _SD_JSON_BUILD_HEX :
+                          strcmp(tok, "oc") == 0 ? _SD_JSON_BUILD_OCTESCAPE :
+                                                   _SD_JSON_BUILD_BYTE_ARRAY;
+                jb_int(S, cmd);
+                jb_ptr(S, b);
+                jb_sz(S, n);
+        } else if (strcmp(tok, "id") == 0 || strcmp(tok, "uu") == 0) {
+                if (S->nid >= JB_MAX_ID) { S->overflow = 1; return 0; }
+                sd_id128_t *id = &S->ids[S->nid++];
+                *id = (sd_id128_t) {};
+                size_t n = 0;
+                char *b = jb_hex(S, rest, &n);
+                if (b) memcpy(id->bytes, b, n < 16 ? n : 16);
+                jb_int(S, strcmp(tok, "id") == 0 ? _SD_JSON_BUILD_ID128 : _SD_JSON_BUILD_UUID);
+                jb_ptr(S, id);
+        } else
+                return -1;
+
+        return 0;
+}
+
+static void do_build(char **argv, int argc) {
+        jb_state *S = calloc(1, sizeof(jb_state));
+        if (!S) exit(3);
+
+        sd_json_variant *out = NULL;
+
+        /* The fixed argument: sd_json_variant **ret. */
+        jb_ptr(S, &out);
+
+        int ok = 1;
+        for (int k = 1; k < argc && ok; k++)
+                if (jb_token(S, argv[k]) < 0)
+                        ok = 0;
+
+        if (!ok || S->overflow) {
+                printf("build perr\n");
+                goto cleanup;
+        }
+
+        ffi_cif cif;
+        if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, 1, (unsigned) S->na, &ffi_type_sint, S->atypes) != FFI_OK) {
+                printf("build perr\n");
+                goto cleanup;
+        }
+        ffi_arg rc = 0;
+        ffi_call(&cif, FFI_FN(sd_json_build), &rc, S->avalues);
+        int r = (int) rc;
+        print_op_result("build", r, out);
+        sd_json_variant_unref(out);
+
+cleanup:
+        for (size_t i = 0; i < S->nvar; i++)
+                sd_json_variant_unref(S->vars[i]);
+        for (size_t i = 0; i < S->nstrv; i++) {
+                for (char **p = S->strvs[i]; p && *p; p++)
+                        free(*p);
+                free(S->strvs[i]);
+        }
+        for (size_t i = 0; i < S->nown; i++)
+                free(S->own[i]);
+        free(S);
+}
+
 int main(void) {
         char *line = NULL;
         size_t cap = 0;
@@ -696,6 +950,8 @@ int main(void) {
                         do_append(argv[0], argv[1], argv[2]);
                 else if (strcmp(argv[0], "filter") == 0)
                         do_filter(argv, argc);
+                else if (strcmp(argv[0], "build") == 0)
+                        do_build(argv, argc);
                 else {
                         fprintf(stderr, "unknown command %s\n", argv[0]);
                         return 2;
