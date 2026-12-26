@@ -24,7 +24,7 @@
 mod common;
 use common::{hex, BusOracle, Rng};
 use sd_libsystemd::bus_message::{parse, Basic, Message};
-use sd_libsystemd::bus_message_builder::{Arg, Builder};
+use sd_libsystemd::bus_message_builder::{AppendArgs, AppendVal, Arg, Builder};
 use sd_verified::bus_signature;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -1147,4 +1147,250 @@ fn matches_upstream_on_big_endian_built_messages() {
         }
     }
     assert_eq!(diffs, 0, "{diffs} big-endian messages decode to different values than little-endian");
+}
+
+// ---- append by a type string ----
+//
+// sd_bus_message_append()/appendv() lay out a body from a signature and a
+// list of values: `bus-oracle append SIG TOK...` runs the real variadic
+// sd_bus_message_append() through v263 (a va_list built with libffi) and
+// prints the bytes, and `append_ours` runs our Builder::appendv() with the
+// same values handed over in an AppendArgs. The two must print the
+// identical line (the append return, the seal return, then the wire bytes),
+// and each side reads back what v263 built. A plan is one random signature
+// and the values its walk consumes, generated together so both sides agree
+// on what goes where.
+
+/// A generated append: a signature and the values its walk consumes, in the
+/// three streams AppendArgs holds (basic values, array counts, variant
+/// signatures), plus the oracle's flat token list in walk order.
+struct AppendPlan {
+    sig: Vec<u8>,
+    tokens: Vec<String>,
+    values: Vec<AppendVal>,
+    counts: Vec<u32>,
+    variants: Vec<Vec<u8>>,
+}
+
+fn clone_val(v: &AppendVal) -> AppendVal {
+    match v {
+        AppendVal::Num(n) => AppendVal::Num(*n),
+        AppendVal::Str(s) => AppendVal::Str(s.clone()),
+    }
+}
+
+/// Walk a sequence of complete types the way append does, picking a value
+/// for each basic type, a count for each array and an inner signature for
+/// each variant, and recording the oracle token and the AppendArgs stream
+/// entry for each (the writer's twin of the reader's value generation).
+fn plan_seq(rng: &mut Rng, types: &[u8], plan: &mut AppendPlan, depth: usize) {
+    let mut i = 0;
+    while i < types.len() {
+        let l = bus_signature::element_length(&types[i..]).unwrap_or(1);
+        match types[i] {
+            b'y' => {
+                let v = rng.next() & 0xff;
+                plan.values.push(AppendVal::Num(v));
+                plan.tokens.push(format!("w:{:08x}", v as u32));
+            }
+            b'b' => {
+                let v = rng.below(2) as u64;
+                plan.values.push(AppendVal::Num(v));
+                plan.tokens.push(format!("w:{:08x}", v as u32));
+            }
+            b'n' | b'q' => {
+                let v = rng.next() & 0xffff;
+                plan.values.push(AppendVal::Num(v));
+                plan.tokens.push(format!("w:{:08x}", v as u32));
+            }
+            b'i' | b'u' => {
+                let v = rng.next() & 0xffff_ffff;
+                plan.values.push(AppendVal::Num(v));
+                plan.tokens.push(format!("w:{:08x}", v as u32));
+            }
+            b'x' | b't' => {
+                let v = rng.next();
+                plan.values.push(AppendVal::Num(v));
+                plan.tokens.push(format!("q:{v:016x}"));
+            }
+            b'd' => {
+                // A finite double, so its bits survive the ffi double
+                // register bit-for-bit (a signalling NaN might not).
+                let mut bits = rng.next();
+                let mut dv = f64::from_bits(bits);
+                if !dv.is_finite() {
+                    dv = (rng.next() % 1000) as f64;
+                    bits = dv.to_bits();
+                }
+                plan.values.push(AppendVal::Num(bits));
+                plan.tokens.push(format!("d:{bits:016x}"));
+            }
+            b's' => {
+                let s = rng.pick::<[u8]>(B_STRINGS).to_vec();
+                plan.tokens.push(format!("s:{}", hex(&s)));
+                plan.values.push(AppendVal::Str(s));
+            }
+            b'o' => {
+                let s = rng.pick::<[u8]>(B_PATHS).to_vec();
+                plan.tokens.push(format!("s:{}", hex(&s)));
+                plan.values.push(AppendVal::Str(s));
+            }
+            b'g' => {
+                let s = rng.pick::<[u8]>(B_SIGS).to_vec();
+                plan.tokens.push(format!("s:{}", hex(&s)));
+                plan.values.push(AppendVal::Str(s));
+            }
+            b'a' => {
+                let elem = &types[i + 1..i + l];
+                let count = [0u32, 0, 1, 1, 2, 3][rng.below(6)];
+                plan.counts.push(count);
+                plan.tokens.push(format!("c:{count:08x}"));
+                for _ in 0..count {
+                    plan_seq(rng, elem, plan, depth);
+                }
+            }
+            b'(' | b'{' => {
+                let inner = &types[i + 1..i + l - 1];
+                plan_seq(rng, inner, plan, depth);
+            }
+            b'v' => {
+                let s = if depth == 0 { vec![b'y'] } else { gen_single_nofd(rng, 2, false) };
+                plan.tokens.push(format!("v:{}", hex(&s)));
+                plan.variants.push(s.clone());
+                plan_seq(rng, &s, plan, depth.saturating_sub(1));
+            }
+            _ => {}
+        }
+        i += l;
+    }
+}
+
+fn gen_append_plan(rng: &mut Rng) -> AppendPlan {
+    let mut sig = Vec::new();
+    for _ in 0..rng.below(4) {
+        let depth = 1 + rng.below(3);
+        sig.extend_from_slice(&gen_single_nofd(rng, depth, false));
+    }
+    let mut plan = AppendPlan { sig: sig.clone(), tokens: Vec::new(), values: Vec::new(), counts: Vec::new(), variants: Vec::new() };
+    plan_seq(rng, &sig, &mut plan, 3);
+    plan
+}
+
+/// The `bus-oracle append` command for a plan.
+fn append_cmd(plan: &AppendPlan) -> String {
+    let mut s = String::from("append ");
+    if plan.sig.is_empty() {
+        s.push('-');
+    } else {
+        // A signature is ASCII type characters, with no spaces.
+        s.push_str(std::str::from_utf8(&plan.sig).expect("signature is ASCII"));
+    }
+    for tok in &plan.tokens {
+        s.push(' ');
+        s.push_str(tok);
+    }
+    s
+}
+
+/// The line our `Builder::appendv()` prints for a plan, in the same shape
+/// as `bus-oracle append`. `big` is the byte order the `Builder` is created
+/// with (the oracle always appends little-endian).
+fn append_ours(big: bool, plan: &AppendPlan) -> String {
+    let mut out = String::new();
+    let mut b = Builder::new_method_call(big, None, b"/", None, b"x").expect("base method call");
+    let mut args =
+        AppendArgs::new(plan.values.iter().map(clone_val).collect(), plan.counts.clone(), plan.variants.clone());
+    let r_app = match b.appendv(&plan.sig, &mut args) {
+        Ok(n) => n,
+        Err(e) => -e,
+    };
+    write!(out, "{r_app}").unwrap();
+    if r_app < 0 {
+        out.push_str(" | E");
+        return out;
+    }
+    let r_seal = match b.seal(1) {
+        Ok(()) => 0,
+        Err(e) => -e,
+    };
+    write!(out, " {r_seal} | ").unwrap();
+    if r_seal < 0 {
+        out.push('E');
+    } else {
+        out.push_str(&hex(&b.into_blob()));
+    }
+    out
+}
+
+#[test]
+fn matches_upstream_on_appended_messages() {
+    let Some(oracle) = BusOracle::from_env(20000) else { return };
+    let mut rng = Rng(oracle.seed ^ 0xb055_000a);
+    let plans: Vec<AppendPlan> = (0..oracle.cases).map(|_| gen_append_plan(&mut rng)).collect();
+    let commands: Vec<String> = plans.iter().map(append_cmd).collect();
+    let ours: Vec<String> = plans.iter().map(|p| append_ours(false, p)).collect();
+    let sealed = ours.iter().filter(|l| l.contains(" | x")).count();
+    let containers =
+        plans.iter().filter(|p| !p.counts.is_empty() || !p.variants.is_empty() || p.sig.contains(&b'(')).count();
+    eprintln!("appended messages: {sealed} of {} sealed, {containers} with containers", ours.len());
+    oracle.compare("bus messages, appended", &commands, &ours);
+}
+
+#[test]
+fn appended_messages_read_back() {
+    // Each side reads the message v263 appended, as the parse tests do.
+    let Some(oracle) = BusOracle::from_env(20000) else { return };
+    let mut rng = Rng(oracle.seed ^ 0xb055_000b);
+    let plans: Vec<AppendPlan> = (0..oracle.cases).map(|_| gen_append_plan(&mut rng)).collect();
+    let commands: Vec<String> = plans.iter().map(append_cmd).collect();
+    let built = oracle.run(&commands.iter().map(|c| format!("{c}\n")).collect::<String>());
+    assert_eq!(built.len(), commands.len());
+    let cases: Vec<Case> = built.iter().filter_map(|l| blob_of(l)).collect();
+    eprintln!("append read-back: {} of {} sealed", cases.len(), plans.len());
+    compare(&oracle, "bus messages, appended then read", &cases);
+}
+
+#[test]
+fn matches_upstream_on_big_endian_appended_messages() {
+    // v263 appends native-endian only, so there is no v263 big-endian build
+    // to compare bytes against; instead v263's reader must decode our
+    // big-endian append to the same values as our little-endian one (which
+    // is byte-identical to v263's own append), and our reader must agree.
+    let Some(oracle) = BusOracle::from_env(20000) else { return };
+    let mut rng = Rng(oracle.seed ^ 0xb055_000c);
+    let plans: Vec<AppendPlan> = (0..oracle.cases).map(|_| gen_append_plan(&mut rng)).collect();
+    let le: Vec<String> = plans.iter().map(|p| append_ours(false, p)).collect();
+    let be: Vec<String> = plans.iter().map(|p| append_ours(true, p)).collect();
+    let mut le_blobs: Vec<Case> = Vec::new();
+    let mut be_blobs: Vec<Case> = Vec::new();
+    for (l, b) in le.iter().zip(&be) {
+        if let (Some(lc), Some(bc)) = (blob_of(l), blob_of(b)) {
+            assert_eq!(bc.blob.first(), Some(&b'B'), "a big-endian append is not marked B");
+            assert_eq!(lc.blob.first(), Some(&b'l'), "a little-endian append is not marked l");
+            le_blobs.push(lc);
+            be_blobs.push(bc);
+        }
+    }
+    eprintln!("big-endian appended: {} of {} sealed in both orders", be_blobs.len(), plans.len());
+    assert!(!be_blobs.is_empty());
+
+    // (1) v263 reads our big-endian bytes, and our reader agrees.
+    compare(&oracle, "bus messages, big endian appended then read", &be_blobs);
+
+    // (2) v263 decodes big-endian to the same values as little-endian.
+    let le_cmd: String = le_blobs.iter().map(|c| format!("{}\n", command(c))).collect();
+    let be_cmd: String = be_blobs.iter().map(|c| format!("{}\n", command(c))).collect();
+    let le_parsed = oracle.run(&le_cmd);
+    let be_parsed = oracle.run(&be_cmd);
+    assert_eq!(le_parsed.len(), be_parsed.len());
+    let mut diffs = 0;
+    for (i, (lp, bp)) in le_parsed.iter().zip(&be_parsed).enumerate() {
+        if lp.replacen(" e=l ", " e=X ", 1) != bp.replacen(" e=B ", " e=X ", 1) {
+            diffs += 1;
+            if diffs <= 10 {
+                eprintln!("big-endian append value mismatch at {i}:\nLE: {lp}\nBE: {bp}");
+            }
+        }
+    }
+    assert_eq!(diffs, 0, "{diffs} big-endian appends decode to different values than little-endian");
 }

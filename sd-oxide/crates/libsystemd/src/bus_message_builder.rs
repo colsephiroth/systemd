@@ -79,13 +79,14 @@
 )]
 
 use sd_verified::bus_names::{interface_name_is_valid, member_name_is_valid, object_path_is_valid, service_name_is_valid};
-use sd_verified::bus_signature::{alignment, is_pair, is_single, is_valid, size};
+use sd_verified::bus_signature::{alignment, element_length_at, is_basic, is_pair, is_single, is_valid, size};
 use sd_verified::bus_wire::{align_to, pad_to, push_u16, push_u32, push_u64, set_u32};
 #[cfg(verus_keep_ghost)]
 use sd_verified::bus_wire::is_align;
 use sd_verified::bytes::{append, range_eq, to_vec};
 use sd_verified::utf8::utf8_valid;
 use vstd::prelude::*;
+use vstd::slice::slice_subrange;
 
 verus! {
 
@@ -96,6 +97,8 @@ pub const ENXIO: i32 = 6;
 pub const ENOMEM: i32 = 12;
 
 pub const EINVAL: i32 = 22;
+
+pub const ERANGE: i32 = 34;
 
 pub const EBADMSG: i32 = 74;
 
@@ -137,6 +140,85 @@ pub const NO_REPLY_EXPECTED: u8 = 1;
 pub enum Arg<'a> {
     Num(u64),
     Str(&'a [u8]),
+}
+
+/// One basic value an [`append`](Builder::append) by a type string
+/// consumes, owning its bytes so it can sit in a [`AppendArgs`] list (the
+/// borrowing [`Arg`] cannot). `Num` is a number's bits (a boolean 0 or not
+/// 0, a double its bit pattern); `Str` the bytes of a string, object path
+/// or signature without their NUL.
+pub enum AppendVal {
+    Num(u64),
+    Str(Vec<u8>),
+}
+
+/// The variable arguments an [`append`](Builder::append) by a type string
+/// consumes, in place of the C `va_list` that `sd_bus_message_append()` and
+/// `_appendv()` take. This is the writing twin of the reader's `ReadArgs`:
+/// walking the type string, the writer asks for one `value` where C would
+/// `va_arg()` a basic value to append, one `count` where C would
+/// `va_arg(ap, unsigned)` the number of elements of an array, and one
+/// `variant` where C would `va_arg(ap, const char*)` the contents of a
+/// variant. The values are taken in the order the writer meets basic
+/// types, the counts in the order it meets arrays, the variants in the
+/// order it meets variants — the same order `sd_bus_message_append()`
+/// reads its `va_list`.
+pub struct AppendArgs {
+    pub values: Vec<AppendVal>,
+    pub vi: usize,
+    pub counts: Vec<u32>,
+    pub ci: usize,
+    pub variants: Vec<Vec<u8>>,
+    pub si: usize,
+}
+
+/// A fresh copy of a value in an [`AppendArgs`] list (indexing hands out a
+/// reference; a value is owned, so its bytes are copied out).
+fn clone_append_val(v: &AppendVal) -> (r: AppendVal) {
+    match v {
+        AppendVal::Num(n) => AppendVal::Num(*n),
+        AppendVal::Str(s) => AppendVal::Str(to_vec(s.as_slice())),
+    }
+}
+
+impl AppendArgs {
+    pub fn new(values: Vec<AppendVal>, counts: Vec<u32>, variants: Vec<Vec<u8>>) -> AppendArgs {
+        AppendArgs { values, vi: 0, counts, ci: 0, variants, si: 0 }
+    }
+
+    /// The next basic value to append; `EINVAL` if the plan runs out (a C
+    /// caller would read undefined bytes off the stack).
+    fn next_value(&mut self) -> (r: Result<AppendVal, i32>) {
+        if self.vi < self.values.len() {
+            let i = self.vi;
+            self.vi = self.vi + 1;
+            Ok(clone_append_val(&self.values[i]))
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    /// The element count for the next array.
+    fn next_count(&mut self) -> (r: Result<u32, i32>) {
+        if self.ci < self.counts.len() {
+            let v = self.counts[self.ci];
+            self.ci = self.ci + 1;
+            Ok(v)
+        } else {
+            Err(EINVAL)
+        }
+    }
+
+    /// The contents signature for the next variant.
+    fn next_variant(&mut self) -> (r: Result<Vec<u8>, i32>) {
+        if self.si < self.variants.len() {
+            let v = to_vec(self.variants[self.si].as_slice());
+            self.si = self.si + 1;
+            Ok(v)
+        } else {
+            Err(EINVAL)
+        }
+    }
 }
 
 /// A container being built: the top level (`enclosing` 0, with the
@@ -881,6 +963,211 @@ impl Builder {
         self.close_container()
     }
 
+    /// `sd_bus_message_append()`: append the sequence of values described
+    /// by the type string `types`, taking each from `args` (see
+    /// [`AppendArgs`]). Returns 1 on success (as upstream, for the empty
+    /// type string too) or an `errno`. In C this is the variadic wrapper
+    /// around `sd_bus_message_appendv()`; with the arguments handed over in
+    /// an [`AppendArgs`] rather than a `va_list`, the two are the same call.
+    // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_append tested=bus_message_differential
+    pub fn append(&mut self, types: &[u8], args: &mut AppendArgs) -> (r: Result<i32, i32>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        self.appendv(types, args)
+    }
+
+    /// `sd_bus_message_appendv()`: the worker [`append`](Builder::append)
+    /// wraps.
+    ///
+    /// Upstream walks the type string with a home-grown stack (`BusTypeStack
+    /// stack[BUS_CONTAINER_DEPTH]`, `type_stack_push`/`type_stack_pop`)
+    /// because the state of a `va_list` is undefined once a function it was
+    /// passed to returns, so the whole walk must stay in one stack frame.
+    /// With the arguments in hand (an [`AppendArgs`], not a `va_list`) there
+    /// is no such limit, so this recurses on the complex types, with the
+    /// depth bounded as everywhere by the 128 open containers. The calls it
+    /// makes on the message — `sd_bus_message_open_container`,
+    /// `sd_bus_message_append_basic`, `sd_bus_message_close_container` —
+    /// their order and their results are upstream's, so the bytes it lays
+    /// out are byte-identical (the mirror image of the reader's `readv`).
+    // port: src/libsystemd/sd-bus/bus-message.c sd_bus_message_appendv tested=bus_message_differential
+    pub fn appendv(&mut self, types: &[u8], args: &mut AppendArgs) -> (r: Result<i32, i32>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        // Upstream's assert_return(!m->sealed, -EPERM), before the walk.
+        if self.sealed {
+            return Err(EPERM);
+        }
+        match self.append_seq(types, args) {
+            Ok(()) => Ok(1),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The body of [`appendv`](Builder::appendv) on one struct-contents
+    /// signature: each complete type of `types` appended in turn, a
+    /// container opened and closed around its contents. The counterpart of
+    /// the reader's `read_seq`.
+    fn append_seq(&mut self, types: &[u8], args: &mut AppendArgs) -> (r: Result<(), i32>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            r.is_ok() ==> final(self).cont.len() == old(self).cont.len(),
+        decreases CONTAINER_DEPTH - old(self).cont.len(),
+    {
+        let mut i: usize = 0;
+        while i < types.len()
+            invariant
+                i <= types.len(),
+                self.wf(),
+                self.cont.len() == old(self).cont.len(),
+            decreases types.len() - i,
+        {
+            let t = types[i];
+            let step: usize;
+            if is_basic(t) {
+                let v = match args.next_value() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err(e);
+                    },
+                };
+                // A number goes in as its bits, a string as its bytes; a
+                // value whose kind does not fit the type is refused by
+                // append_basic (-ENXIO/-EINVAL), as a wrong va_arg would be.
+                let code = match v {
+                    AppendVal::Num(n) => self.append_basic(t, Arg::Num(n)),
+                    AppendVal::Str(s) => self.append_basic(t, Arg::Str(s.as_slice())),
+                };
+                match code {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                step = 1;
+            } else if t == b'a' {
+                let k = match element_length_at(types, i + 1, true, 0, 0) {
+                    Some(k) => k,
+                    None => {
+                        return Err(EINVAL);
+                    },
+                };
+                let s = slice_subrange(types, i + 1, i + 1 + k);
+                // Upstream opens the array, then reads the element count:
+                // on an open failure the count va_arg is not consumed.
+                match self.open_container(TYPE_ARRAY, s) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                let count = match args.next_count() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Err(e);
+                    },
+                };
+                let mut j: u32 = 0;
+                while j < count
+                    invariant
+                        self.wf(),
+                        self.cont.len() == old(self).cont.len() + 1,
+                    decreases count - j,
+                {
+                    match self.append_seq(s, args) {
+                        Ok(()) => {},
+                        Err(e) => {
+                            return Err(e);
+                        },
+                    }
+                    j = j + 1;
+                }
+                match self.close_container() {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                step = 1 + k;
+            } else if t == b'v' {
+                // The variant signature is read before the container is
+                // opened (upstream's s = va_arg(ap, const char*)).
+                let s = match args.next_variant() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Err(e);
+                    },
+                };
+                match self.open_container(TYPE_VARIANT, s.as_slice()) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                match self.append_seq(s.as_slice(), args) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                match self.close_container() {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                step = 1;
+            } else if t == b'(' || t == b'{' {
+                let k = match element_length_at(types, i, true, 0, 0) {
+                    Some(k) => k,
+                    None => {
+                        return Err(EINVAL);
+                    },
+                };
+                if k < 2 {
+                    return Err(ERANGE);
+                }
+                let s = slice_subrange(types, i + 1, i + k - 1);
+                let x = if t == b'(' {
+                    TYPE_STRUCT
+                } else {
+                    TYPE_DICT_ENTRY
+                };
+                match self.open_container(x, s) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                match self.append_seq(s, args) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                match self.close_container() {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return Err(e);
+                    },
+                }
+                step = k;
+            } else {
+                return Err(EINVAL);
+            }
+            i += step;
+        }
+        Ok(())
+    }
+
     /// `sd_bus_message_seal()`: write the signature field (and, with file
     /// descriptors, the count — none here), then set the serial. No
     /// container may be open.
@@ -1247,5 +1534,90 @@ impl Builder {
     /// How many containers are open (the top level included).
     pub fn depth(&self) -> usize {
         self.cont.len()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn call() -> Builder {
+        Builder::new_method_call(false, None, b"/", None, b"x").expect("base method call")
+    }
+
+    #[test]
+    fn empty_signature_appends_nothing() {
+        // sd_bus_message_append(m, "") returns 1 and lays out no body.
+        let mut b = call();
+        let mut args = AppendArgs::new(Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(b.appendv(b"", &mut args), Ok(1));
+        assert_eq!(b.signature(), b"");
+    }
+
+    #[test]
+    fn append_on_a_sealed_message_is_eperm() {
+        let mut b = call();
+        b.seal(1).expect("seal");
+        let mut args = AppendArgs::new(vec![AppendVal::Num(1)], Vec::new(), Vec::new());
+        assert_eq!(b.appendv(b"u", &mut args), Err(EPERM));
+    }
+
+    #[test]
+    fn running_out_of_values_is_einval() {
+        // A C caller would read undefined bytes off the stack; the model
+        // refuses instead.
+        let mut b = call();
+        let mut args = AppendArgs::new(Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(b.appendv(b"u", &mut args), Err(EINVAL));
+    }
+
+    #[test]
+    fn running_out_of_array_counts_is_einval() {
+        let mut b = call();
+        let mut args = AppendArgs::new(Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(b.appendv(b"au", &mut args), Err(EINVAL));
+    }
+
+    #[test]
+    fn running_out_of_variant_signatures_is_einval() {
+        let mut b = call();
+        let mut args = AppendArgs::new(Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(b.appendv(b"v", &mut args), Err(EINVAL));
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_kind_is_refused() {
+        // A number where a string is wanted (or the reverse) is refused by
+        // append_basic, as a wrong va_arg would be.
+        let mut b = call();
+        let mut args = AppendArgs::new(vec![AppendVal::Num(1)], Vec::new(), Vec::new());
+        assert!(b.appendv(b"s", &mut args).is_err());
+    }
+
+    #[test]
+    fn a_nested_message_matches_piece_by_piece() {
+        // Appending by a type string lays out the same bytes as opening the
+        // containers and appending the values by hand.
+        let mut by_string = call();
+        let mut args = AppendArgs::new(
+            vec![AppendVal::Num(7), AppendVal::Str(b"hi".to_vec()), AppendVal::Num(9)],
+            vec![1],
+            Vec::new(),
+        );
+        assert_eq!(by_string.appendv(b"a(is)u", &mut args), Ok(1));
+        by_string.seal(1).expect("seal");
+
+        let mut by_hand = call();
+        by_hand.open_container(TYPE_ARRAY, b"(is)").expect("open array");
+        by_hand.open_container(TYPE_STRUCT, b"is").expect("open struct");
+        by_hand.append_basic(b'i', Arg::Num(7)).expect("i");
+        by_hand.append_basic(b's', Arg::Str(b"hi")).expect("s");
+        by_hand.close_container().expect("close struct");
+        by_hand.close_container().expect("close array");
+        by_hand.append_basic(b'u', Arg::Num(9)).expect("u");
+        by_hand.seal(1).expect("seal");
+
+        assert_eq!(by_string.into_blob(), by_hand.into_blob());
     }
 }
