@@ -18,7 +18,9 @@ mod common;
 use common::{hex, BusOracle, Rng};
 use sd_verified::json::{self, JsonType, Variant};
 
-/// The flags the oracle formats with, in its order.
+/// The flags the oracle formats with, in its order. The three with
+/// `FORMAT_COLOR` compare the exact ANSI colour sequences; the oracle runs
+/// with `SYSTEMD_COLORS=16`, so its `ansi_*()` emit the base-16 escapes.
 const FORMATS: &[u32] = &[
     0,
     json::FORMAT_NEWLINE,
@@ -27,6 +29,9 @@ const FORMATS: &[u32] = &[
     json::FORMAT_SEQ,
     json::FORMAT_PRETTY | json::FORMAT_NEWLINE | json::FORMAT_SSE | json::FORMAT_SEQ,
     json::FORMAT_OFF | json::FORMAT_PRETTY,
+    json::FORMAT_COLOR,
+    json::FORMAT_COLOR | json::FORMAT_PRETTY,
+    json::FORMAT_COLOR | json::FORMAT_NEWLINE,
 ];
 
 /// What the oracle prints for `parse FLAGS TEXT`, from the Rust.
@@ -298,6 +303,135 @@ fn matches_upstream_on_generated_texts() {
         assert!(count(e) > 0, "no text fails with errno {e}");
     }
     oracle.compare("json texts", &commands, &ours);
+}
+
+// --- Parse from a file and parse-continue (issue #312, L1.6).
+
+/// Our line for a `parsefile FLAGS STRING` command: write the bytes to a
+/// temporary file, parse it with the libsystemd file reader, and format
+/// exactly as `parse_line` (the source filename is dropped, so the value
+/// and its formats are those of `json::parse` on the same bytes).
+fn parse_file_line(flags: u32, text: &[u8], nonce: usize) -> String {
+    let path = std::env::temp_dir().join(format!("sdo-json-{}-{nonce}", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    let parsed = sd_libsystemd::json_io::parse_file(&path, flags);
+    std::fs::remove_file(&path).ok();
+    let (line, column) = parsed.position.unwrap_or((4242, 4242));
+    let mut out = match &parsed.result {
+        Ok(_) => format!("parsefile r=0 line={line} col={column}"),
+        Err(e) => format!("parsefile r=-{e} line={line} col={column}"),
+    };
+    if let Ok(v) = &parsed.result {
+        for f in FORMATS {
+            match json::format(v, *f) {
+                Ok(t) => out.push_str(&format!(" {f}={}:{}", t.len(), &hex(&t)[1..])),
+                Err(e) => out.push_str(&format!(" {f}=-{e}:")),
+            }
+        }
+    }
+    out
+}
+
+/// Our line for a `continue FLAGS STRING` command: parse one value at a
+/// time with [`json::parse_continue`], mirroring the oracle's loop.
+fn continue_line(flags: u32, text: &[u8]) -> String {
+    let mut out = String::from("continue");
+    let mut off = 0usize;
+    for _ in 0..64 {
+        let start = off;
+        let c = json::parse_continue(&text[off..], flags);
+        let (line, column) = c.position;
+        match &c.result {
+            Ok(_) => out.push_str(&format!(" |off={start} r=0 line={line} col={column}")),
+            Err(e) => out.push_str(&format!(" |off={start} r=-{e} line={line} col={column}")),
+        }
+        match &c.result {
+            Ok(v) => {
+                let t = json::format(v, 0).unwrap();
+                out.push_str(&format!(" ={}:{}", t.len(), &hex(&t)[1..]));
+                off += c.consumed;
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Several JSON values one after another, with white space between them,
+/// and no NUL byte (a C string for `sd_json_parse_continue`).
+fn gen_continue_text(rng: &mut Rng) -> Vec<u8> {
+    let sep: &[&[u8]] = &[b" ", b"", b"\n", b"\t ", b"  \n\t"];
+    let mut t = Vec::new();
+    for i in 0..1 + rng.below(5) {
+        if i > 0 {
+            t.extend_from_slice(rng.pick::<[u8]>(sep));
+        }
+        let mut v = gen_text(rng);
+        v.retain(|&b| b != 0);
+        if v.is_empty() {
+            v.push(b'0');
+        }
+        t.extend_from_slice(&v);
+    }
+    t
+}
+
+fn file_continue_cases(oracle: &BusOracle) -> (Vec<String>, Vec<String>) {
+    let mut rng = Rng(oracle.seed ^ 0x0003_0b1c);
+    let mut commands = Vec::new();
+    let mut ours = Vec::new();
+    let mut nonce = 0usize;
+    // Hand-written parsefile cases, including the empty file (ENODATA).
+    for (flags, text) in [
+        (0u32, &b""[..]),
+        (0, b"42"),
+        (0, b"{\"a\":1,\"b\":[2,3]}"),
+        (2, b"[1,2]"),
+        (4, b"{\"x\":true}"),
+        (0, b"  \"hello\"  "),
+    ] {
+        commands.push(format!("parsefile {flags} {}", hex(text)));
+        ours.push(parse_file_line(flags, text, nonce));
+        nonce += 1;
+    }
+    // Hand-written continue cases: several values, errors, white space.
+    for text in [
+        &b"1 2 3"[..],
+        b"{\"a\":1}[2,3]\"x\"",
+        b"true false null",
+        b"1 2 x",
+        b"",
+        b"   ",
+        b"[1][2]",
+        b"42",
+    ] {
+        commands.push(format!("continue 0 {}", hex(text)));
+        ours.push(continue_line(0, text));
+    }
+    // Generated cases.
+    for _ in 0..oracle.cases {
+        let text = gen_text(&mut rng);
+        let flags = if rng.chance(4) { *rng.pick::<u32>(&[&2, &4, &6]) } else { 0 };
+        commands.push(format!("parsefile {flags} {}", hex(&text)));
+        ours.push(parse_file_line(flags, &text, nonce));
+        nonce += 1;
+
+        let ct = gen_continue_text(&mut rng);
+        commands.push(format!("continue {flags} {}", hex(&ct)));
+        ours.push(continue_line(flags, &ct));
+    }
+    (commands, ours)
+}
+
+#[test]
+fn matches_upstream_on_file_and_continue() {
+    let Some(oracle) = BusOracle::json_from_env(8000) else { return };
+    let (commands, ours) = file_continue_cases(&oracle);
+    let files = ours.iter().filter(|l| l.starts_with("parsefile r=0 ")).count();
+    let conts = ours.iter().filter(|l| l.contains("|off=0 r=0")).count();
+    eprintln!("json file+continue: {} cases, {files} files parsed, {conts} continues with a first value", ours.len());
+    assert!(files > 0 && conts > 0);
+    oracle.compare("json file+continue", &commands, &ours);
 }
 
 // --- The variant object: constructors and accessors (issue #308, L1.2).

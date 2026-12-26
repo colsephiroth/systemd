@@ -12,7 +12,19 @@
  * value and what is left in reterr_line and reterr_column, which are set
  * to 4242 before the call; then, for a value, what
  * sd_json_variant_format() returns for each set of flags below, with the
- * text in hex.
+ * text in hex. The flag sets include SD_JSON_FORMAT_COLOR; main() sets
+ * SYSTEMD_COLORS=16 so colours are on and fixed.
+ *
+ *   parsefile FLAGS STRING
+ *
+ * Like parse, but the bytes are written to a temporary file and read back
+ * with sd_json_parse_file(), to exercise the file-reading path.
+ *
+ *   continue FLAGS STRING
+ *
+ * Parse one value at a time with sd_json_parse_continue(): for each, the
+ * byte offset it started at, the return value, the stop line/column, and
+ * the value formatted with flags 0. Stops at the first error or 64 values.
  *
  * The accessor and constructor commands (L1.2, issue #308) build a variant
  * and then print a fixed battery of accessor results with dump_variant():
@@ -137,6 +149,12 @@ static const sd_json_format_flags_t format_flags[] = {
         SD_JSON_FORMAT_SEQ,
         SD_JSON_FORMAT_PRETTY|SD_JSON_FORMAT_NEWLINE|SD_JSON_FORMAT_SSE|SD_JSON_FORMAT_SEQ,
         SD_JSON_FORMAT_OFF|SD_JSON_FORMAT_PRETTY,
+        /* Colours: main() sets SYSTEMD_COLORS=16, so colors_enabled() is
+         * true and ansi_green()/ansi_highlight_blue() emit the base-16
+         * sequences. The Rust formats COLOR the same way. */
+        SD_JSON_FORMAT_COLOR,
+        SD_JSON_FORMAT_COLOR|SD_JSON_FORMAT_PRETTY,
+        SD_JSON_FORMAT_COLOR|SD_JSON_FORMAT_NEWLINE,
 };
 
 static void do_parse(const char *flags, const char *a) {
@@ -160,6 +178,80 @@ static void do_parse(const char *flags, const char *a) {
                 }
         putchar('\n');
         sd_json_variant_unref(v);
+        free(s);
+}
+
+/* parsefile FLAGS STRING: write STRING's bytes to a temporary file and
+ * parse it with sd_json_parse_file(), then the same battery do_parse
+ * prints. Exercises the file-reading path; the source filename is NULL, so
+ * the formatted output matches do_parse for the same bytes. */
+static void do_parsefile(const char *flags, const char *a) {
+        size_t n = 0;
+        char *s = arg_bytes_n(a, &n);
+        unsigned line = 4242, column = 4242;
+        sd_json_variant *v = NULL;
+        FILE *f;
+        int r;
+
+        f = tmpfile();
+        if (!f)
+                exit(3);
+        if (s && n > 0)
+                fwrite(s, 1, n, f);
+        rewind(f);
+
+        r = sd_json_parse_file(f, NULL, (sd_json_parse_flags_t) strtoul(flags, NULL, 10), &v, &line, &column);
+        printf("parsefile r=%d line=%u col=%u", r, line, column);
+        if (r >= 0)
+                for (size_t i = 0; i < sizeof(format_flags) / sizeof(format_flags[0]); i++) {
+                        char *t = NULL;
+                        int k;
+
+                        k = sd_json_variant_format(v, format_flags[i], &t);
+                        printf(" %u=%d:", (unsigned) format_flags[i], k);
+                        for (int j = 0; j < k; j++)
+                                printf("%02x", (unsigned char) t[j]);
+                        free(t);
+                }
+        putchar('\n');
+        sd_json_variant_unref(v);
+        fclose(f);
+        free(s);
+}
+
+/* continue FLAGS STRING: parse one value at a time from STRING with
+ * sd_json_parse_continue(), reporting for each the byte offset it started
+ * at, the return value, the stop line/column and the value formatted with
+ * flags 0. Stops at the first error or after 64 values. STRING is expected
+ * to be free of NUL bytes (a C string). */
+static void do_continue(const char *flags, const char *a) {
+        char *s = arg_bytes(a);
+        sd_json_parse_flags_t fl = (sd_json_parse_flags_t) strtoul(flags, NULL, 10);
+        const char *p = s;
+
+        printf("continue");
+        for (int iter = 0; iter < 64 && p; iter++) {
+                const char *start = p;
+                unsigned line = 4242, column = 4242;
+                sd_json_variant *v = NULL;
+                int r;
+
+                r = sd_json_parse_continue(&p, fl, &v, &line, &column);
+                printf(" |off=%ld r=%d line=%u col=%u", (long) (start - s), r, line, column);
+                if (r >= 0) {
+                        char *t = NULL;
+                        int k = sd_json_variant_format(v, 0, &t);
+
+                        printf(" =%d:", k);
+                        for (int j = 0; j < k; j++)
+                                printf("%02x", (unsigned char) t[j]);
+                        free(t);
+                }
+                sd_json_variant_unref(v);
+                if (r < 0)
+                        break;
+        }
+        putchar('\n');
         free(s);
 }
 
@@ -1136,6 +1228,12 @@ int main(void) {
         size_t cap = 0;
         ssize_t n;
 
+        /* Force colours on and to the base-16 palette, so that
+         * sd_json_variant_format() with SD_JSON_FORMAT_COLOR emits a fixed
+         * set of ANSI sequences regardless of whether stdout is a tty. The
+         * Rust formatter treats SD_JSON_FORMAT_COLOR the same way. */
+        setenv("SYSTEMD_COLORS", "16", 1);
+
         /* A developer build aborts where assert_return() fails; the error
          * it returns in a release build is what is compared. */
         log_set_assert_return_is_critical(false);
@@ -1155,6 +1253,10 @@ int main(void) {
 
                 if (strcmp(argv[0], "parse") == 0 && argc >= 2)
                         do_parse(argv[1], argc >= 3 ? argv[2] : NULL);
+                else if (strcmp(argv[0], "parsefile") == 0 && argc >= 2)
+                        do_parsefile(argv[1], argc >= 3 ? argv[2] : NULL);
+                else if (strcmp(argv[0], "continue") == 0 && argc >= 3)
+                        do_continue(argv[1], argv[2]);
                 else if (strcmp(argv[0], "acc") == 0 && argc >= 3)
                         do_accparse(argv[1], argv[2], argc >= 4 ? argv[3] : NULL);
                 else if (strcmp(argv[0], "new_array") == 0)
