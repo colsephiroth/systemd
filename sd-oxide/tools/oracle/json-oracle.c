@@ -30,8 +30,33 @@
  *   new_array_bytes STRING      sd_json_variant_new_array_bytes()
  *   new_array_strv N S1..SN     sd_json_variant_new_array_strv(), each Si
  *                               "x" and hex, the NUL-terminated byte string
+ *   new_base64 STRING           sd_json_variant_new_base64() over the bytes
+ *   new_base32hex STRING        sd_json_variant_new_base32hex()
+ *   new_octescape STRING        sd_json_variant_new_octescape()
  *
  * KEY is "x" and hex (a key to look up with sd_json_variant_by_key) or "-".
+ *
+ * The decoder commands parse a JSON text and run a decoder on the result:
+ *
+ *   unhex STRING                sd_json_variant_unhex() of the parsed value
+ *   unbase64 STRING             sd_json_variant_unbase64() of it
+ *
+ * STRING is "x" and hex of the JSON text. The answer is "r=N:" and, when
+ * N is non-negative, the decoded bytes in hex.
+ *
+ * The recursive variant operations (L1.2, issue #308), each over parsed
+ * JSON texts given as "x" and hex:
+ *
+ *   norm STRING                 sd_json_variant_is_normalized()
+ *   sort STRING                 sd_json_variant_sort(), the status and the
+ *                               formatted result
+ *   equal STRING_A STRING_B     sd_json_variant_equal()
+ *   find STRING_HAY STRING_N    sd_json_variant_find(), found-flag and, if
+ *                               found, the formatted element
+ *   new_array N S1..SN          sd_json_variant_new_array() over the parsed
+ *                               elements, the status and formatted result
+ *
+ * (sd_json_variant_normalize() is not compared; see do_tree_op().)
  */
 
 #include <errno.h>
@@ -282,6 +307,21 @@ static void do_ctor(char **argv, int argc) {
                 char *b = arg_bytes_n(argv[1], &n);
                 r = sd_json_variant_new_array_bytes(&v, b, n);
                 free(b);
+        } else if (strcmp(cmd, "new_base64") == 0 && argc >= 2) {
+                size_t n = 0;
+                char *b = arg_bytes_n(argv[1], &n);
+                r = sd_json_variant_new_base64(&v, b, n);
+                free(b);
+        } else if (strcmp(cmd, "new_base32hex") == 0 && argc >= 2) {
+                size_t n = 0;
+                char *b = arg_bytes_n(argv[1], &n);
+                r = sd_json_variant_new_base32hex(&v, b, n);
+                free(b);
+        } else if (strcmp(cmd, "new_octescape") == 0 && argc >= 2) {
+                size_t n = 0;
+                char *b = arg_bytes_n(argv[1], &n);
+                r = sd_json_variant_new_octescape(&v, b, n);
+                free(b);
         } else if (strcmp(cmd, "new_array_strv") == 0 && argc >= 2) {
                 int cnt = (int) strtol(argv[1], NULL, 10);
                 char **l = calloc((size_t) cnt + 1, sizeof(char*));
@@ -306,6 +346,115 @@ static void do_ctor(char **argv, int argc) {
         else
                 putchar('\n');
         sd_json_variant_unref(v);
+}
+
+/* Parse the JSON text in a (flags 0), or NULL on failure. */
+static sd_json_variant* parse_arg(const char *a, int *ret_r) {
+        char *s = arg_bytes(a);
+        sd_json_variant *v = NULL;
+        int r = sd_json_parse(s, 0, &v, NULL, NULL);
+        free(s);
+        if (ret_r)
+                *ret_r = r;
+        return v;
+}
+
+/* is_normalized / sort of a parsed value. (normalize is not compared: its
+ * unconditional qsort of m/2 pairs orders non-string array elements by
+ * pointer address via json_cmp_strings(), which a pointerless model cannot
+ * reproduce.) */
+static void do_tree_op(const char *cmd, const char *a) {
+        int pr;
+        sd_json_variant *v = parse_arg(a, &pr);
+        if (pr < 0) {
+                printf("%s perr=%d\n", cmd, pr);
+                return;
+        }
+        if (strcmp(cmd, "norm") == 0)
+                printf("norm v=%d\n", !!sd_json_variant_is_normalized(v));
+        else {
+                int r = sd_json_variant_sort(&v);
+                printf("sort r=%d ", r);
+                print_fmt0(v);
+                putchar('\n');
+        }
+        sd_json_variant_unref(v);
+}
+
+/* equal / find over two parsed values. */
+static void do_pair_op(const char *cmd, const char *a, const char *b) {
+        int ra, rb;
+        sd_json_variant *va = parse_arg(a, &ra);
+        sd_json_variant *vb = parse_arg(b, &rb);
+        if (ra < 0 || rb < 0)
+                printf("%s perr\n", cmd);
+        else if (strcmp(cmd, "equal") == 0)
+                printf("equal r=%d\n", !!sd_json_variant_equal(va, vb));
+        else {
+                sd_json_variant *w = sd_json_variant_find(va, vb);
+                printf("find %d ", !!w);
+                if (w)
+                        print_fmt0(w);
+                putchar('\n');
+        }
+        sd_json_variant_unref(va);
+        sd_json_variant_unref(vb);
+}
+
+/* new_array over N parsed values. */
+static void do_new_array(char **argv, int argc) {
+        int n = argc >= 2 ? (int) strtol(argv[1], NULL, 10) : 0;
+        sd_json_variant **a = calloc((size_t) n + 1, sizeof(sd_json_variant*));
+        if (!a)
+                exit(3);
+        int ok = 1;
+        for (int i = 0; i < n; i++) {
+                int r;
+                if (2 + i >= argc) { ok = 0; break; }
+                a[i] = parse_arg(argv[2 + i], &r);
+                if (r < 0) { ok = 0; break; }
+        }
+        if (ok) {
+                sd_json_variant *v = NULL;
+                int r = sd_json_variant_new_array(&v, a, (size_t) n);
+                printf("new_array r=%d ", r);
+                if (r >= 0)
+                        print_fmt0(v);
+                putchar('\n');
+                sd_json_variant_unref(v);
+        } else
+                printf("new_array perr\n");
+        for (int i = 0; i < n; i++)
+                sd_json_variant_unref(a[i]);
+        free(a);
+}
+
+/* Parse the JSON text in a, then run a decoder on the result. */
+static void do_decode(const char *cmd, const char *a) {
+        char *s = arg_bytes(a);
+        sd_json_variant *v = NULL;
+        void *data = NULL;
+        size_t size = 0;
+        int r;
+
+        r = sd_json_parse(s, 0, &v, NULL, NULL);
+        if (r < 0) {
+                printf("%s perr=%d\n", cmd, r);
+                free(s);
+                return;
+        }
+        if (strcmp(cmd, "unhex") == 0)
+                r = sd_json_variant_unhex(v, &data, &size);
+        else
+                r = sd_json_variant_unbase64(v, &data, &size);
+        printf("%s r=%d:", cmd, r);
+        if (r >= 0)
+                for (size_t i = 0; i < size; i++)
+                        printf("%02x", ((const unsigned char*) data)[i]);
+        putchar('\n');
+        free(data);
+        sd_json_variant_unref(v);
+        free(s);
 }
 
 int main(void) {
@@ -334,8 +483,16 @@ int main(void) {
                         do_parse(argv[1], argc >= 3 ? argv[2] : NULL);
                 else if (strcmp(argv[0], "acc") == 0 && argc >= 3)
                         do_accparse(argv[1], argv[2], argc >= 4 ? argv[3] : NULL);
+                else if (strcmp(argv[0], "new_array") == 0)
+                        do_new_array(argv, argc);
                 else if (strncmp(argv[0], "new_", 4) == 0)
                         do_ctor(argv, argc);
+                else if ((strcmp(argv[0], "unhex") == 0 || strcmp(argv[0], "unbase64") == 0) && argc >= 2)
+                        do_decode(argv[0], argv[1]);
+                else if ((strcmp(argv[0], "norm") == 0 || strcmp(argv[0], "sort") == 0) && argc >= 2)
+                        do_tree_op(argv[0], argv[1]);
+                else if ((strcmp(argv[0], "equal") == 0 || strcmp(argv[0], "find") == 0) && argc >= 3)
+                        do_pair_op(argv[0], argv[1], argv[2]);
                 else {
                         fprintf(stderr, "unknown command %s\n", argv[0]);
                         return 2;

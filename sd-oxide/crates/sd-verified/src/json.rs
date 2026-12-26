@@ -63,7 +63,8 @@
     clippy::needless_return,
     clippy::manual_is_ascii_check,
     clippy::assign_op_pattern,
-    clippy::question_mark
+    clippy::question_mark,
+    clippy::ptr_arg
 )]
 
 use crate::ascii::{is_ws, starts_with};
@@ -2359,6 +2360,1123 @@ impl Variant {
         }
     }
 }
+
+/// `EPIPE`: a hex or base64 string ends in the middle of a group.
+pub const EPIPE: i32 = 32;
+
+/// `ENAMETOOLONG`: base64 padding is followed by more than whitespace.
+pub const ENAMETOOLONG: i32 = 36;
+
+/// `EMEDIUMTYPE`: [`Variant::sort`] on a value that is not an object, and
+/// [`Variant::normalize`] on one that is neither an object nor an array.
+pub const EMEDIUMTYPE: i32 = 124;
+
+/// `base64char()`: the base64 digit for the low six bits of `x`, from the
+/// alphabet `A-Za-z0-9+/`.
+pub open spec fn base64char_spec(x: u8) -> u8 {
+    let v = (x & 63) as u8;
+    if v < 26 {
+        (b'A' + v) as u8
+    } else if v < 52 {
+        (b'a' + (v - 26)) as u8
+    } else if v < 62 {
+        (b'0' + (v - 52)) as u8
+    } else if v == 62 {
+        b'+'
+    } else {
+        b'/'
+    }
+}
+
+// port: src/basic/hexdecoct.c base64char tested=json_differential
+pub fn base64char(x: u8) -> (r: u8)
+    ensures
+        r == base64char_spec(x),
+        r >= 0x20,
+{
+    assert((x & 63) < 64) by (bit_vector);
+    let v = x & 63;
+    if v < 26 {
+        b'A' + v
+    } else if v < 52 {
+        b'a' + (v - 26)
+    } else if v < 62 {
+        b'0' + (v - 52)
+    } else if v == 62 {
+        b'+'
+    } else {
+        b'/'
+    }
+}
+
+/// `base32hexchar()`: the base32hex digit for the low five bits of `x`,
+/// from the alphabet `0-9A-V` (RFC 4648 section 7).
+pub open spec fn base32hexchar_spec(x: u8) -> u8 {
+    let v = (x & 31) as u8;
+    if v < 10 {
+        (b'0' + v) as u8
+    } else {
+        (b'A' + (v - 10)) as u8
+    }
+}
+
+// port: src/basic/hexdecoct.c base32hexchar tested=json_differential
+pub fn base32hexchar(x: u8) -> (r: u8)
+    ensures
+        r == base32hexchar_spec(x),
+        r >= 0x20,
+{
+    assert((x & 31) < 32) by (bit_vector);
+    let v = x & 31;
+    if v < 10 {
+        b'0' + v
+    } else {
+        b'A' + (v - 10)
+    }
+}
+
+/// `unbase64char()`: the six-bit value of a base64 digit, of the regular
+/// (`+/`) or the URL-safe (`-_`) alphabet, and `None` for anything else.
+pub open spec fn unbase64char_spec(c: u8) -> Option<u8> {
+    if b'A' <= c <= b'Z' {
+        Some((c - b'A') as u8)
+    } else if b'a' <= c <= b'z' {
+        Some((c - b'a' + 26) as u8)
+    } else if b'0' <= c <= b'9' {
+        Some((c - b'0' + 52) as u8)
+    } else if c == b'+' || c == b'-' {
+        Some(62)
+    } else if c == b'/' || c == b'_' {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+// port: src/basic/hexdecoct.c unbase64char tested=json_differential
+pub fn unbase64char(c: u8) -> (r: Option<u8>)
+    ensures
+        r == unbase64char_spec(c),
+        r matches Some(v) ==> v < 64,
+{
+    if b'A' <= c && c <= b'Z' {
+        Some(c - b'A')
+    } else if b'a' <= c && c <= b'z' {
+        Some(c - b'a' + 26)
+    } else if b'0' <= c && c <= b'9' {
+        Some(c - b'0' + 52)
+    } else if c == b'+' || c == b'-' {
+        Some(62)
+    } else if c == b'/' || c == b'_' {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+/// How a base64 digit position reads: the end of the text, a `=` pad, a
+/// digit, or a byte that is neither.
+pub enum B64 {
+    End,
+    Pad,
+    Bad,
+    Digit(u8),
+}
+
+/// `unbase64_next()`: skip whitespace, read one base64 digit or `=`, then
+/// skip the whitespace after it; `from` moves past what was read.
+fn b64_next(s: &[u8], from: usize) -> (r: (B64, usize))
+    requires
+        from <= s.len(),
+    ensures
+        from <= r.1 <= s.len(),
+        !(r.0 is End) ==> from < r.1,
+        r.0 matches B64::Digit(v) ==> v < 64,
+{
+    let mut i = from;
+    while i < s.len() && is_ws(s[i])
+        invariant
+            from <= i <= s.len(),
+        decreases s.len() - i,
+    {
+        i = i + 1;
+    }
+    if i >= s.len() {
+        return (B64::End, i);
+    }
+    let here = s[i];
+    let out = if here == b'=' {
+        B64::Pad
+    } else {
+        match unbase64char(here) {
+            Some(v) => B64::Digit(v),
+            None => B64::Bad,
+        }
+    };
+    i = i + 1;
+    while i < s.len() && is_ws(s[i])
+        invariant
+            from < i <= s.len(),
+        decreases s.len() - i,
+    {
+        i = i + 1;
+    }
+    (out, i)
+}
+
+impl Variant {
+    /// `sd_json_variant_new_base64()`: the bytes of `p` as a base64 string
+    /// with `=` padding (`base64mem()`), always valid UTF-8.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_new_base64 tested=json_differential
+    // port: src/basic/hexdecoct.c base64mem_full partial
+    pub fn new_base64(p: &[u8]) -> (r: Variant)
+        ensures
+            r is String,
+    {
+        let mut out: Vec<u8> = Vec::new();
+        let n = p.len();
+        let mut i = 0;
+        while n - i >= 3
+            invariant
+                i <= n,
+                n == p.len(),
+                i % 3 == 0,
+            decreases n - i,
+        {
+            assert(i + 2 < n);
+            let x0 = p[i];
+            let x1 = p[i + 1];
+            let x2 = p[i + 2];
+            out.push(base64char(x0 / 4));
+            out.push(base64char((x0 % 4) * 16 + x1 / 16));
+            out.push(base64char((x1 % 16) * 4 + x2 / 64));
+            out.push(base64char(x2 % 64));
+            i = i + 3;
+        }
+        let rem = n - i;
+        if rem == 2 {
+            let x0 = p[i];
+            let x1 = p[i + 1];
+            out.push(base64char(x0 / 4));
+            out.push(base64char((x0 % 4) * 16 + x1 / 16));
+            out.push(base64char((x1 % 16) * 4));
+            out.push(b'=');
+        } else if rem == 1 {
+            let x0 = p[i];
+            out.push(base64char(x0 / 4));
+            out.push(base64char((x0 % 4) * 16));
+            out.push(b'=');
+            out.push(b'=');
+        }
+        Variant::String(out)
+    }
+
+    /// `sd_json_variant_new_base32hex()`: the bytes of `p` as a base32hex
+    /// string without padding (`base32hexmem(.., false)`), always valid
+    /// UTF-8.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_new_base32hex tested=json_differential
+    // port: src/basic/hexdecoct.c base32hexmem partial
+    pub fn new_base32hex(p: &[u8]) -> (r: Variant)
+        ensures
+            r is String,
+    {
+        let mut out: Vec<u8> = Vec::new();
+        let n = p.len();
+        let mut i = 0;
+        while n - i >= 5
+            invariant
+                i <= n,
+                n == p.len(),
+                i % 5 == 0,
+            decreases n - i,
+        {
+            assert(i + 4 < n);
+            let x0 = p[i];
+            let x1 = p[i + 1];
+            let x2 = p[i + 2];
+            let x3 = p[i + 3];
+            let x4 = p[i + 4];
+            out.push(base32hexchar(x0 / 8));
+            out.push(base32hexchar((x0 % 8) * 4 + x1 / 64));
+            out.push(base32hexchar((x1 % 64) / 2));
+            out.push(base32hexchar((x1 % 2) * 16 + x2 / 16));
+            out.push(base32hexchar((x2 % 16) * 2 + x3 / 128));
+            out.push(base32hexchar((x3 % 128) / 4));
+            out.push(base32hexchar((x3 % 4) * 8 + x4 / 32));
+            out.push(base32hexchar(x4 % 32));
+            i = i + 5;
+        }
+        let rem = n - i;
+        if rem == 4 {
+            let x0 = p[i];
+            let x1 = p[i + 1];
+            let x2 = p[i + 2];
+            let x3 = p[i + 3];
+            out.push(base32hexchar(x0 / 8));
+            out.push(base32hexchar((x0 % 8) * 4 + x1 / 64));
+            out.push(base32hexchar((x1 % 64) / 2));
+            out.push(base32hexchar((x1 % 2) * 16 + x2 / 16));
+            out.push(base32hexchar((x2 % 16) * 2 + x3 / 128));
+            out.push(base32hexchar((x3 % 128) / 4));
+            out.push(base32hexchar((x3 % 4) * 8));
+        } else if rem == 3 {
+            let x0 = p[i];
+            let x1 = p[i + 1];
+            let x2 = p[i + 2];
+            out.push(base32hexchar(x0 / 8));
+            out.push(base32hexchar((x0 % 8) * 4 + x1 / 64));
+            out.push(base32hexchar((x1 % 64) / 2));
+            out.push(base32hexchar((x1 % 2) * 16 + x2 / 16));
+            out.push(base32hexchar((x2 % 16) * 2));
+        } else if rem == 2 {
+            let x0 = p[i];
+            let x1 = p[i + 1];
+            out.push(base32hexchar(x0 / 8));
+            out.push(base32hexchar((x0 % 8) * 4 + x1 / 64));
+            out.push(base32hexchar((x1 % 64) / 2));
+            out.push(base32hexchar((x1 % 2) * 16));
+        } else if rem == 1 {
+            let x0 = p[i];
+            out.push(base32hexchar(x0 / 8));
+            out.push(base32hexchar((x0 % 8) * 4));
+        }
+        Variant::String(out)
+    }
+
+    /// `sd_json_variant_new_octescape()`: the bytes of `p` with every
+    /// control character, `"`, `\` and byte above 126 written as `\nnn`
+    /// octal (`octescape()`), always printable ASCII.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_new_octescape tested=json_differential
+    // port: src/basic/escape.c octescape_full partial
+    pub fn new_octescape(p: &[u8]) -> (r: Variant)
+        ensures
+            r is String,
+    {
+        let mut out: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < p.len()
+            invariant
+                i <= p.len(),
+            decreases p.len() - i,
+        {
+            let u = p[i];
+            if u < 0x20 || u >= 127 || u == b'\\' || u == b'"' {
+                out.push(b'\\');
+                out.push(b'0' + u / 64);
+                out.push(b'0' + (u / 8) % 8);
+                out.push(b'0' + u % 8);
+            } else {
+                out.push(u);
+            }
+            i = i + 1;
+        }
+        Variant::String(out)
+    }
+
+    /// `sd_json_variant_unhex()`: the bytes a hex string stands for,
+    /// whitespace between digits ignored (`unhexmem_full()`). `EINVAL` for a
+    /// value that is not a string or a byte that is neither a hex digit nor
+    /// whitespace, `EPIPE` for an odd number of digits.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_unhex tested=json_differential
+    // port: src/basic/hexdecoct.c unhexmem_full tested=json_differential
+    pub fn unhex(&self) -> (r: Result<Vec<u8>, i32>)
+        ensures
+            match r {
+                Ok(_) => self is String,
+                Err(e) => e == EINVAL || e == EPIPE,
+            },
+    {
+        let s: &[u8] = match self {
+            Variant::String(s) => s.as_slice(),
+            _ => return Err(EINVAL),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut i = 0;
+        loop
+            invariant
+                i <= s.len(),
+                self is String,
+            decreases s.len() - i,
+        {
+            let ghost start = i;
+            // The first digit of a byte, skipping whitespace before it.
+            while i < s.len() && is_ws(s[i])
+                invariant
+                    start <= i <= s.len(),
+                decreases s.len() - i,
+            {
+                i = i + 1;
+            }
+            if i >= s.len() {
+                return Ok(out);
+            }
+            let a = match unhexchar(s[i]) {
+                Some(a) => a,
+                None => return Err(EINVAL),
+            };
+            assert(a < 16);
+            i = i + 1;
+            while i < s.len() && is_ws(s[i])
+                invariant
+                    start < i <= s.len(),
+                decreases s.len() - i,
+            {
+                i = i + 1;
+            }
+            // The second digit; its absence is an odd count.
+            if i >= s.len() {
+                return Err(EPIPE);
+            }
+            let b = match unhexchar(s[i]) {
+                Some(b) => b,
+                None => return Err(EINVAL),
+            };
+            assert(b < 16);
+            i = i + 1;
+            while i < s.len() && is_ws(s[i])
+                invariant
+                    start < i <= s.len(),
+                decreases s.len() - i,
+            {
+                i = i + 1;
+            }
+            out.push(a * 16 + b);
+        }
+    }
+
+    /// `sd_json_variant_unbase64()`: the bytes a base64 string stands for,
+    /// whitespace ignored (`unbase64mem_full()`). `EINVAL` for a value that
+    /// is not a string, a stray byte or misplaced padding; `EPIPE` for a
+    /// truncated group; `ENAMETOOLONG` for anything but whitespace after the
+    /// padding.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_unbase64 tested=json_differential
+    // port: src/basic/hexdecoct.c unbase64mem_full tested=json_differential
+    pub fn unbase64(&self) -> (r: Result<Vec<u8>, i32>)
+        ensures
+            match r {
+                Ok(_) => self is String,
+                Err(e) => e == EINVAL || e == EPIPE || e == ENAMETOOLONG,
+            },
+    {
+        let s: &[u8] = match self {
+            Variant::String(s) => s.as_slice(),
+            _ => return Err(EINVAL),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut i = 0;
+        loop
+            invariant
+                i <= s.len(),
+                self is String,
+            decreases s.len() - i,
+        {
+            let (a, ia) = b64_next(s, i);
+            let av = match a {
+                B64::End => return Ok(out),
+                B64::Bad => return Err(EINVAL),
+                // Padding is not allowed at the start of a group.
+                B64::Pad => return Err(EINVAL),
+                B64::Digit(v) => v,
+            };
+            let (b, ib) = b64_next(s, ia);
+            let bv = match b {
+                B64::End => return Err(EPIPE),
+                B64::Bad => return Err(EINVAL),
+                // Nor at the second character.
+                B64::Pad => return Err(EINVAL),
+                B64::Digit(v) => v,
+            };
+            let (c, ic) = b64_next(s, ib);
+            let (d, id) = b64_next(s, ic);
+            // Upstream reads c and d and reports their End/stray-byte errors
+            // before looking at where the padding sits.
+            match c {
+                B64::End => return Err(EPIPE),
+                B64::Bad => return Err(EINVAL),
+                _ => {},
+            }
+            match d {
+                B64::End => return Err(EPIPE),
+                B64::Bad => return Err(EINVAL),
+                _ => {},
+            }
+            if matches!(c, B64::Pad) {
+                // Padding at the third character: the fourth must pad too.
+                if !matches!(d, B64::Pad) {
+                    return Err(EINVAL);
+                }
+                if bv % 16 != 0 {
+                    return Err(EINVAL);
+                }
+                if id < s.len() {
+                    return Err(ENAMETOOLONG);
+                }
+                out.push(av * 4 + bv / 16);
+                return Ok(out);
+            }
+            let cv = match c {
+                B64::Digit(v) => v,
+                _ => return Err(EINVAL),
+            };
+            if matches!(d, B64::Pad) {
+                if cv % 4 != 0 {
+                    return Err(EINVAL);
+                }
+                if id < s.len() {
+                    return Err(ENAMETOOLONG);
+                }
+                out.push(av * 4 + bv / 16);
+                out.push((bv % 16) * 16 + cv / 4);
+                return Ok(out);
+            }
+            let dv = match d {
+                B64::Digit(v) => v,
+                _ => return Err(EINVAL),
+            };
+            out.push(av * 4 + bv / 16);
+            out.push((bv % 16) * 16 + cv / 4);
+            out.push((cv % 4) * 64 + dv);
+            i = id;
+        }
+    }
+}
+
+/// The key bytes of the pair at index `p` of an object's elements, and an
+/// empty slice for a key that is not a string (which a valid object never
+/// holds).
+fn obj_key(e: &Vec<Variant>, p: usize) -> (r: &[u8])
+    requires
+        2 * p < e.len(),
+{
+    match &e[2 * p] {
+        Variant::String(s) => s.as_slice(),
+        _ => [].as_slice(),
+    }
+}
+
+/// The key/value pairs of `e` (an object's elements) in ascending `strcmp`
+/// order of their keys (`json_cmp_strings()`), by a selection sort that
+/// moves each pair as a whole. Keys that are not strings compare as empty,
+/// which a valid object never has.
+fn sort_object_pairs(e: &Vec<Variant>) -> (r: Vec<Variant>)
+    ensures
+        r.len() == 2 * (e.len() / 2),
+{
+    let n = e.len();
+    let pairs = n / 2;
+    // The order of the pairs, as indices into the pairs of `e`.
+    let mut order: Vec<usize> = Vec::new();
+    let mut p = 0;
+    while p < pairs
+        invariant
+            p <= pairs,
+            pairs == n / 2,
+            order.len() == p,
+            forall|k: int| 0 <= k < p ==> #[trigger] order[k] < pairs,
+        decreases pairs - p,
+    {
+        order.push(p);
+        p = p + 1;
+    }
+    let mut i = 0;
+    while i < pairs
+        invariant
+            i <= pairs,
+            pairs == n / 2,
+            n == e.len(),
+            order.len() == pairs,
+            forall|k: int| 0 <= k < pairs ==> #[trigger] order[k] < pairs,
+        decreases pairs - i,
+    {
+        let mut m = i;
+        let mut j = i + 1;
+        while j < pairs
+            invariant
+                i < pairs,
+                i <= m < pairs,
+                i < j <= pairs,
+                pairs == n / 2,
+                n == e.len(),
+                order.len() == pairs,
+                forall|k: int| 0 <= k < pairs ==> #[trigger] order[k] < pairs,
+            decreases pairs - j,
+        {
+            assert(2 * order[j as int] < n) by {
+                assert(order[j as int] < pairs);
+            }
+            assert(2 * order[m as int] < n) by {
+                assert(order[m as int] < pairs);
+            }
+            let kj = obj_key(e, order[j]);
+            let km = obj_key(e, order[m]);
+            if compare(kj, km) == Ordering::Less {
+                m = j;
+            }
+            j = j + 1;
+        }
+        let t = order[i];
+        order.set(i, order[m]);
+        order.set(m, t);
+        i = i + 1;
+    }
+    let mut flat: Vec<Variant> = Vec::new();
+    let mut k = 0;
+    while k < pairs
+        invariant
+            k <= pairs,
+            pairs == n / 2,
+            n == e.len(),
+            order.len() == pairs,
+            flat.len() == 2 * k,
+            forall|q: int| 0 <= q < pairs ==> #[trigger] order[q] < pairs,
+        decreases pairs - k,
+    {
+        let idx = order[k];
+        assert(2 * idx + 1 < n) by {
+            assert(idx < pairs);
+            assert(2 * pairs <= n);
+        }
+        flat.push(e[2 * idx].clone());
+        flat.push(e[2 * idx + 1].clone());
+        k = k + 1;
+    }
+    flat
+}
+
+/// Whether the keys of an object's elements `e` are in strictly ascending
+/// `strcmp` order, the condition `sd_json_variant_is_sorted()` and the
+/// "sorted" flag record. One pair or none is trivially sorted.
+fn keys_sorted(e: &Vec<Variant>) -> bool {
+    let pairs = e.len() / 2;
+    let mut p = 1;
+    while p < pairs
+        invariant
+            1 <= p,
+            pairs == e.len() / 2,
+        decreases pairs - p,
+    {
+        assert(2 * p < e.len());
+        let prev = obj_key(e, p - 1);
+        let cur = obj_key(e, p);
+        if compare(prev, cur) != Ordering::Less {
+            return false;
+        }
+        p = p + 1;
+    }
+    true
+}
+
+/// What a value contributes to [`Variant::is_normalized`]: `Bad` for a real
+/// that is not an integer (which cannot be normalized), `Leaf` for any
+/// other scalar and for an empty container, and `Cont` for a non-empty
+/// array or object whose elements must be examined in turn.
+enum NClass<'a> {
+    Bad,
+    Leaf,
+    Cont(&'a Vec<Variant>, bool),
+}
+
+fn classify_norm(v: &Variant) -> (r: NClass<'_>)
+    ensures
+        r matches NClass::Cont(e, _) ==> steps(*v) == 2 + steps_from(*e, 0),
+{
+    match v {
+        Variant::Real(d) =>
+            if (real_as_i64(*d) as f64) == *d || (real_as_u64(*d) as f64) == *d {
+                NClass::Leaf
+            } else {
+                NClass::Bad
+            },
+        Variant::Array(e) =>
+            if e.len() == 0 {
+                NClass::Leaf
+            } else {
+                NClass::Cont(e, false)
+            },
+        Variant::Object(e) =>
+            if e.len() == 0 {
+                NClass::Leaf
+            } else {
+                NClass::Cont(e, true)
+            },
+        _ => NClass::Leaf,
+    }
+}
+
+/// The bytes of a string value, and an empty slice otherwise (a key that a
+/// valid object never has).
+fn as_key(v: &Variant) -> &[u8] {
+    match v {
+        Variant::String(s) => s.as_slice(),
+        _ => [].as_slice(),
+    }
+}
+
+/// The pair index in an object's elements `e` whose key equals `key`, if
+/// any. Keys of a valid object are unique, so there is at most one.
+// port: src/libsystemd/sd-json/sd-json.c sd_json_variant_by_key_full partial
+fn find_key(e: &Vec<Variant>, key: &[u8]) -> (r: Option<usize>)
+    ensures
+        r matches Some(j) ==> 2 * j + 1 < e.len(),
+{
+    let pairs = e.len() / 2;
+    let mut p = 0;
+    while p < pairs
+        invariant
+            p <= pairs,
+            pairs == e.len() / 2,
+        decreases pairs - p,
+    {
+        assert(2 * p < e.len());
+        if bytes_eq(obj_key(e, p), key) {
+            assert(2 * p + 1 < e.len());
+            return Some(p);
+        }
+        p = p + 1;
+    }
+    None
+}
+
+/// How two values compare at the top: `No` if they already differ, `Yes` if
+/// they are equal scalars, `Both` if they are an array or object of the same
+/// length whose elements must be compared. This is
+/// `sd_json_variant_equal()` for everything but the recursion, with the same
+/// cross-type number rules (`sd_json_variant_has_type()`).
+enum EqShallow<'a> {
+    No,
+    Yes,
+    Both(&'a Vec<Variant>, &'a Vec<Variant>, bool),
+}
+
+fn eq_shallow<'a>(a: &'a Variant, b: &'a Variant) -> (r: EqShallow<'a>)
+    ensures
+        r matches EqShallow::Both(ea, eb, _) ==> steps(*a) == 2 + steps_from(*ea, 0) && ea.len() == eb.len(),
+{
+    let ta = a.vtype();
+    if !b.has_type(ta) {
+        return EqShallow::No;
+    }
+    match a {
+        Variant::String(sa) =>
+            match b.string() {
+                Some(sb) =>
+                    if bytes_eq(sa.as_slice(), sb) {
+                        EqShallow::Yes
+                    } else {
+                        EqShallow::No
+                    },
+                None => EqShallow::No,
+            },
+        Variant::Integer(_) =>
+            if a.integer() == b.integer() {
+                EqShallow::Yes
+            } else {
+                EqShallow::No
+            },
+        Variant::Unsigned(_) =>
+            if a.unsigned() == b.unsigned() {
+                EqShallow::Yes
+            } else {
+                EqShallow::No
+            },
+        Variant::Real(_) =>
+            if a.real() == b.real() {
+                EqShallow::Yes
+            } else {
+                EqShallow::No
+            },
+        Variant::Boolean(_) =>
+            if a.boolean() == b.boolean() {
+                EqShallow::Yes
+            } else {
+                EqShallow::No
+            },
+        Variant::Null => EqShallow::Yes,
+        Variant::Array(ea) =>
+            match b {
+                Variant::Array(eb) =>
+                    if ea.len() == eb.len() {
+                        EqShallow::Both(ea, eb, false)
+                    } else {
+                        EqShallow::No
+                    },
+                _ => EqShallow::No,
+            },
+        Variant::Object(ea) =>
+            match b {
+                Variant::Object(eb) =>
+                    if ea.len() == eb.len() {
+                        EqShallow::Both(ea, eb, true)
+                    } else {
+                        EqShallow::No
+                    },
+                _ => EqShallow::No,
+            },
+    }
+}
+
+/// A level of the two-tree comparison of [`Variant::equal`]: the elements of
+/// a matching array or object pair, and the next element of the left one to
+/// line up with the right.
+struct EqFrame<'a> {
+    ea: &'a Vec<Variant>,
+    eb: &'a Vec<Variant>,
+    object: bool,
+    next: usize,
+}
+
+/// The comparisons still to make: as in the formatter, one for the left
+/// value of each open frame from the next element on.
+spec fn eq_steps_left(stack: Seq<EqFrame>) -> nat
+    decreases stack.len(),
+{
+    if stack.len() == 0 {
+        0
+    } else {
+        eq_steps_left(stack.drop_last()) + 1 + steps_from(*stack.last().ea, stack.last().next as int)
+    }
+}
+
+/// The elements of a non-empty array or object, and `None` for anything
+/// else (a scalar or an empty container, both of depth 0).
+fn child_elements(v: &Variant) -> (r: Option<&Vec<Variant>>)
+    ensures
+        r matches Some(e) ==> steps(*v) == 2 + steps_from(*e, 0),
+{
+    match v {
+        Variant::Array(e) =>
+            if e.len() == 0 {
+                None
+            } else {
+                Some(e)
+            },
+        Variant::Object(e) =>
+            if e.len() == 0 {
+                None
+            } else {
+                Some(e)
+            },
+        _ => None,
+    }
+}
+
+/// `json_variant_depth(v) >= DEPTH_MAX`: whether some array or object in `v`
+/// is nested `DEPTH_MAX` levels deep. The nesting level of the container
+/// on top of the stack is the stack's length, as in the formatter, so a
+/// child reached from it sits one level deeper. An explicit stack keeps a
+/// deep value off the call stack.
+// port: src/libsystemd/sd-json/sd-json.c json_variant_depth tested=json_differential
+fn too_deep(v: &Variant) -> (r: bool) {
+    let mut stack: Vec<Open> = Vec::new();
+    match child_elements(v) {
+        None => return false,
+        Some(e) => {
+            if 1 >= DEPTH_MAX {
+                return true;
+            }
+            stack.push(Open { elements: e, object: false, next: 0 });
+        },
+    }
+    loop
+        invariant
+            stack.len() < DEPTH_MAX,
+        decreases steps_left(stack@),
+    {
+        let ghost before = stack@;
+        let mut top = match stack.pop() {
+            Some(top) => top,
+            None => return false,
+        };
+        assert(stack@ =~= before.drop_last());
+        assert(top == before.last());
+        if top.next >= top.elements.len() {
+            proof {
+                assert(steps_from(*top.elements, top.next as int) == 0);
+                assert(steps_left(before) == steps_left(stack@) + 1 + steps_from(*top.elements, top.next as int));
+            }
+            continue;
+        }
+        let element = &top.elements[top.next];
+        top.next += 1;
+        let ghost around = stack@;
+        stack.push(top);
+        let ghost here = stack@;
+        proof {
+            assert(here.drop_last() =~= around);
+            assert(here.last() == top);
+            assert(steps_left(before) == steps_left(around) + 1 + steps_from(*top.elements, top.next - 1));
+            assert(steps_left(here) == steps_left(around) + 1 + steps_from(*top.elements, top.next as int));
+            assert(steps_left(here) + steps(*element) == steps_left(before));
+            assert(steps(*element) >= 1);
+        }
+        match child_elements(element) {
+            None => {},
+            Some(e2) => {
+                // This child sits one level below the container now on top.
+                if stack.len() + 1 >= DEPTH_MAX {
+                    return true;
+                }
+                stack.push(Open { elements: e2, object: false, next: 0 });
+                proof {
+                    assert(stack@.drop_last() =~= here);
+                    assert(stack@.last() == Open { elements: e2, object: false, next: 0 });
+                    assert(steps_left(stack@) == steps_left(here) + 1 + steps_from(*e2, 0));
+                }
+            },
+        }
+    }
+}
+
+impl Variant {
+    /// `sd_json_variant_equal()`: whether two values are equal, comparing
+    /// numbers across the integer/unsigned/real types where the value
+    /// survives (`sd_json_variant_has_type()`), arrays element by element,
+    /// and objects by matching each key of the left against the right
+    /// regardless of order. An explicit stack keeps the two-tree walk off
+    /// the call stack.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_equal tested=json_differential
+    pub fn equal(&self, other: &Variant) -> (r: bool) {
+        let mut stack: Vec<EqFrame> = Vec::new();
+        match eq_shallow(self, other) {
+            EqShallow::No => return false,
+            EqShallow::Yes => return true,
+            EqShallow::Both(ea, eb, object) => {
+                stack.push(EqFrame { ea, eb, object, next: 0 });
+            },
+        }
+        loop
+            invariant
+                forall|k: int| 0 <= k < stack.len() ==> (#[trigger] stack[k]).ea.len() == stack[k].eb.len(),
+            decreases eq_steps_left(stack@),
+        {
+            let ghost before = stack@;
+            let mut top = match stack.pop() {
+                Some(top) => top,
+                None => return true,
+            };
+            assert(stack@ =~= before.drop_last());
+            assert(top == before.last());
+            assert(top.ea.len() == top.eb.len());
+            if top.next >= top.ea.len() {
+                proof {
+                    assert(steps_from(*top.ea, top.next as int) == 0);
+                    assert(eq_steps_left(before) == eq_steps_left(stack@) + 1 + steps_from(*top.ea, top.next as int));
+                }
+                continue;
+            }
+            if top.object && top.ea.len() - top.next < 2 {
+                proof {
+                    assert(eq_steps_left(before) == eq_steps_left(stack@) + 1 + steps_from(*top.ea, top.next as int));
+                }
+                continue;
+            }
+            let ghost prev_next = top.next;
+            let ca: &Variant;
+            let cb: &Variant;
+            if top.object {
+                let key = as_key(&top.ea[top.next]);
+                let j = match find_key(top.eb, key) {
+                    Some(j) => j,
+                    None => return false,
+                };
+                ca = &top.ea[top.next + 1];
+                cb = &top.eb[2 * j + 1];
+                top.next = top.next + 2;
+            } else {
+                ca = &top.ea[top.next];
+                cb = &top.eb[top.next];
+                top.next = top.next + 1;
+            }
+            let ghost around = stack@;
+            stack.push(top);
+            let ghost here = stack@;
+            proof {
+                assert(here.drop_last() =~= around);
+                assert(here.last() == top);
+                assert(eq_steps_left(before) == eq_steps_left(around) + 1 + steps_from(*top.ea, prev_next as int));
+                assert(eq_steps_left(here) == eq_steps_left(around) + 1 + steps_from(*top.ea, top.next as int));
+                // The steps consumed from this frame bound the decrease.
+                assert(steps(*ca) >= 1);
+                if top.object {
+                    assert(steps_from(*top.ea, prev_next as int) == steps(top.ea[prev_next as int]) + steps(
+                        top.ea[prev_next as int + 1],
+                    ) + steps_from(*top.ea, top.next as int));
+                    assert(ca == top.ea[prev_next as int + 1]);
+                    assert(steps(top.ea[prev_next as int]) >= 1);
+                } else {
+                    assert(steps_from(*top.ea, prev_next as int) == steps(top.ea[prev_next as int]) + steps_from(
+                        *top.ea,
+                        top.next as int,
+                    ));
+                    assert(ca == top.ea[prev_next as int]);
+                }
+            }
+            match eq_shallow(ca, cb) {
+                EqShallow::No => return false,
+                EqShallow::Yes => {},
+                EqShallow::Both(ea2, eb2, object2) => {
+                    stack.push(EqFrame { ea: ea2, eb: eb2, object: object2, next: 0 });
+                    proof {
+                        assert(stack@.drop_last() =~= here);
+                        assert(stack@.last() == EqFrame { ea: ea2, eb: eb2, object: object2, next: 0 });
+                        assert(eq_steps_left(stack@) == eq_steps_left(here) + 1 + steps_from(*ea2, 0));
+                    }
+                },
+            }
+        }
+    }
+
+    /// `sd_json_variant_find()`: the first element of an array that equals
+    /// `needle`, or `None`. A value that is not an array has no element to
+    /// find.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_find tested=json_differential
+    pub fn find(&self, needle: &Variant) -> (r: Option<&Variant>) {
+        match self {
+            Variant::Array(e) => {
+                let n = e.len();
+                let mut i = 0;
+                while i < n
+                    invariant
+                        i <= n,
+                        n == e.len(),
+                    decreases n - i,
+                {
+                    if e[i].equal(needle) {
+                        return Some(&e[i]);
+                    }
+                    i += 1;
+                }
+                None
+            },
+            _ => None,
+        }
+    }
+
+    /// `sd_json_variant_new_array()`: an array of the given elements. Each
+    /// is refused with `ELNRNG` if it is nested `DEPTH_MAX` deep, so the new
+    /// array stays within the limit; an empty list makes an empty array.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_new_array partial
+    // port: src/libsystemd/sd-json/sd-json.c json_variant_array_put_element partial
+    pub fn new_array(elements: Vec<Variant>) -> (r: Result<Variant, i32>)
+        ensures
+            match r {
+                Ok(v) => v == Variant::Array(elements),
+                Err(e) => e == ELNRNG,
+            },
+    {
+        let mut i = 0;
+        while i < elements.len()
+            invariant
+                i <= elements.len(),
+            decreases elements.len() - i,
+        {
+            if too_deep(&elements[i]) {
+                return Err(ELNRNG);
+            }
+            i += 1;
+        }
+        Ok(Variant::Array(elements))
+    }
+
+    /// `sd_json_variant_is_normalized()`: whether every object anywhere in
+    /// the value has strictly ascending keys and no real that is not an
+    /// integer appears (upstream cannot normalize such a real). A scalar or
+    /// an empty container is normalized. Done with an explicit stack, as the
+    /// formatter is, so a deep value costs memory and not call depth.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_is_normalized tested=json_differential
+    pub fn is_normalized(&self) -> (r: bool) {
+        let mut stack: Vec<Open> = Vec::new();
+        match classify_norm(self) {
+            NClass::Bad => return false,
+            NClass::Leaf => return true,
+            NClass::Cont(e, object) => {
+                if object && !keys_sorted(e) {
+                    return false;
+                }
+                stack.push(Open { elements: e, object, next: 0 });
+            },
+        }
+        loop
+            decreases steps_left(stack@),
+        {
+            let ghost before = stack@;
+            let mut top = match stack.pop() {
+                Some(top) => top,
+                None => return true,
+            };
+            assert(stack@ =~= before.drop_last());
+            assert(top == before.last());
+            if top.next >= top.elements.len() {
+                proof {
+                    assert(steps_from(*top.elements, top.next as int) == 0);
+                    assert(steps_left(before) == steps_left(stack@) + 1 + steps_from(*top.elements, top.next as int));
+                }
+                continue;
+            }
+            let element = &top.elements[top.next];
+            top.next += 1;
+            let ghost around = stack@;
+            stack.push(top);
+            let ghost here = stack@;
+            proof {
+                assert(here.drop_last() =~= around);
+                assert(here.last() == top);
+                assert(steps_left(before) == steps_left(around) + 1 + steps_from(*top.elements, top.next - 1));
+                assert(steps_left(here) == steps_left(around) + 1 + steps_from(*top.elements, top.next as int));
+                assert(steps_left(here) + steps(*element) == steps_left(before));
+                assert(steps(*element) >= 1);
+            }
+            match classify_norm(element) {
+                NClass::Bad => return false,
+                NClass::Leaf => {},
+                NClass::Cont(e2, object2) => {
+                    if object2 && !keys_sorted(e2) {
+                        return false;
+                    }
+                    stack.push(Open { elements: e2, object: object2, next: 0 });
+                    proof {
+                        assert(stack@.drop_last() =~= here);
+                        assert(stack@.last() == Open { elements: e2, object: object2, next: 0 });
+                        assert(steps_left(stack@) == steps_left(here) + 1 + steps_from(*e2, 0));
+                    }
+                },
+            }
+        }
+    }
+
+    /// `sd_json_variant_sort()`: an object with its key/value pairs put in
+    /// ascending key order. The value is returned together with the status
+    /// upstream returns: 0 if it was already sorted (so nothing moved), 1 if
+    /// it was reordered. A value that is not an object is already "sorted"
+    /// and comes back with 0. `EMEDIUMTYPE` is upstream's code for a
+    /// non-object, which this never reaches since such a value is sorted;
+    /// `new_object()` may still answer `EINVAL` or `ENOTUNIQ` when rebuilding.
+    // port: src/libsystemd/sd-json/sd-json.c sd_json_variant_sort tested=json_differential
+    // port: src/libsystemd/sd-json/sd-json.c json_cmp_strings tested=json_differential
+    pub fn sort(self) -> (r: Result<(i32, Variant), i32>)
+        ensures
+            match r {
+                Ok((code, v)) => (code == 0 || code == 1) && (code == 1 ==> v is Object),
+                Err(e) => e == EMEDIUMTYPE || e == EINVAL || e == ENOTUNIQ,
+            },
+    {
+        if self.is_sorted() {
+            return Ok((0, self));
+        }
+        match self {
+            Variant::Object(e) => {
+                let flat = sort_object_pairs(&e);
+                match Variant::new_object(flat) {
+                    Ok(v) => Ok((1, v)),
+                    Err(e) => Err(e),
+                }
+            },
+            // Unreachable: a non-object is already sorted above.
+            _ => Err(EMEDIUMTYPE),
+        }
+    }
+}
+
 
 } // verus!
 
