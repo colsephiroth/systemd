@@ -33,6 +33,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <ffi.h>
+
 #include "sd-bus.h"
 
 #include <fcntl.h>
@@ -612,6 +614,144 @@ static void do_build(char *first, char *save) {
         putchar('\n');
 }
 
+/* --- sd_bus_message_append() by a type string, via a libffi va_list ---
+ *
+ *   append SIG TOK...
+ *
+ * A method call is made (dest NULL, path "/", iface NULL, member "x"), its
+ * body filled by one real sd_bus_message_append(m, SIG, ...) call, and the
+ * message sealed. SIG is the type string, or "-" for the empty string.
+ * Each TOK is one whitespace-free variadic argument, pushed in the order
+ * the walk of SIG consumes it, with the default-promotion type libffi needs:
+ *
+ *   w:HEX8    a 32-bit int slot (y, b, n, q, i, u): 8 hex digits, its bits
+ *   q:HEX16   a 64-bit int slot (x, t): 16 hex digits, its bits
+ *   d:HEX16   a double (d): 16 hex digits, the double's bits
+ *   s:xHEX    a string/object-path/signature pointer (s, o, g): "x" and the
+ *             bytes as hex (NUL-terminated here); "-" for a NULL pointer
+ *   c:HEX8    an array element count (unsigned), 8 hex digits
+ *   v:xHEX    a variant contents-signature pointer, like s; "-" for NULL
+ *
+ * The answer, in the shape of "build":
+ *
+ *   <r_append> <r_seal> | x<hex>    both succeeded, the wire bytes
+ *   <r_append> [<r_seal>] | E       append or seal failed
+ */
+
+#define APP_MAX_ARGS 8192
+
+typedef union {
+        uint32_t u32;
+        uint64_t u64;
+        double d;
+        void *p;
+} app_slot;
+
+static void do_append(char *sig_tok, char *save) {
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *m = NULL;
+        ffi_type *atypes[APP_MAX_ARGS];
+        void *avalues[APP_MAX_ARGS];
+        app_slot slots[APP_MAX_ARGS];
+        char *owned[APP_MAX_ARGS];
+        size_t nowned = 0;
+        size_t na = 0;
+        bool bad = false;
+
+        int r = sd_bus_message_new_method_call(bus, &m, NULL, "/", NULL, "x");
+        if (r < 0) {
+                printf("%d | E\n", r);
+                return;
+        }
+
+        /* SIG: "-" is the empty type string. The buffer must outlive the
+         * ffi_call, so it is tracked for freeing. */
+        char *sig = (sig_tok && strcmp(sig_tok, "-") == 0) ? strdup("") : strdup(sig_tok ?: "");
+        if (!sig)
+                abort();
+        owned[nowned++] = sig;
+
+        /* Fixed arguments: sd_bus_message *m, const char *types. */
+        atypes[na] = &ffi_type_pointer; slots[na].p = m; avalues[na] = &slots[na]; na++;
+        atypes[na] = &ffi_type_pointer; slots[na].p = sig; avalues[na] = &slots[na]; na++;
+
+        for (char *tok = strtok_r(NULL, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+                if (na >= APP_MAX_ARGS - 1 || nowned >= APP_MAX_ARGS - 1) {
+                        bad = true;
+                        break;
+                }
+                char *colon = strchr(tok, ':');
+                if (!colon) {
+                        bad = true;
+                        break;
+                }
+                *colon = 0;
+                char *rest = colon + 1;
+
+                if (strcmp(tok, "w") == 0 || strcmp(tok, "c") == 0) {
+                        slots[na].u32 = (uint32_t) strtoull(rest, NULL, 16);
+                        atypes[na] = &ffi_type_uint32;
+                        avalues[na] = &slots[na];
+                        na++;
+                } else if (strcmp(tok, "q") == 0) {
+                        slots[na].u64 = (uint64_t) strtoull(rest, NULL, 16);
+                        atypes[na] = &ffi_type_uint64;
+                        avalues[na] = &slots[na];
+                        na++;
+                } else if (strcmp(tok, "d") == 0) {
+                        uint64_t bits = (uint64_t) strtoull(rest, NULL, 16);
+                        double dv;
+                        memcpy(&dv, &bits, sizeof dv);
+                        slots[na].d = dv;
+                        atypes[na] = &ffi_type_double;
+                        avalues[na] = &slots[na];
+                        na++;
+                } else if (strcmp(tok, "s") == 0 || strcmp(tok, "v") == 0) {
+                        /* "x" and hex digits, or "-" / anything else NULL. */
+                        char *b = arg_bytes(rest, NULL);
+                        if (b)
+                                owned[nowned++] = b;
+                        slots[na].p = b;
+                        atypes[na] = &ffi_type_pointer;
+                        avalues[na] = &slots[na];
+                        na++;
+                } else {
+                        bad = true;
+                        break;
+                }
+        }
+
+        if (bad) {
+                printf("perr | E\n");
+                goto cleanup;
+        }
+
+        ffi_cif cif;
+        if (ffi_prep_cif_var(&cif, FFI_DEFAULT_ABI, 2, (unsigned) na, &ffi_type_sint, atypes) != FFI_OK) {
+                printf("perr | E\n");
+                goto cleanup;
+        }
+        ffi_arg rc = 0;
+        ffi_call(&cif, FFI_FN(sd_bus_message_append), &rc, avalues);
+        int r_append = (int) rc;
+
+        printf("%d", r_append);
+        if (r_append < 0) {
+                printf(" | E\n");
+                goto cleanup;
+        }
+        int r_seal = sd_bus_message_seal(m, 1, 0);
+        printf(" %d | ", r_seal);
+        if (r_seal < 0)
+                putchar('E');
+        else
+                put_blob(m);
+        putchar('\n');
+
+cleanup:
+        for (size_t i = 0; i < nowned; i++)
+                free(owned[i]);
+}
+
 int main(void) {
         char *line = NULL;
         size_t cap = 0;
@@ -650,6 +790,9 @@ int main(void) {
                 } else if (strcmp(cmd, "build") == 0) {
                         /* `a` is the first op token; `save` holds the rest. */
                         do_build(a, save);
+                } else if (strcmp(cmd, "append") == 0) {
+                        /* `a` is SIG; `save` holds the value tokens. */
+                        do_append(a, save);
                 } else {
                         fprintf(stderr, "unknown command %s\n", cmd);
                         return 2;
