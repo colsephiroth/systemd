@@ -673,6 +673,12 @@ enum BOp {
     Return(u32),
     /// cookie, error name, optional message.
     Error(u32, Vec<u8>, Option<Vec<u8>>),
+    /// cookie, optional destination (`bus->unique_name`), error name,
+    /// optional message (`bus_message_new_synthetic_error`).
+    Synth(u32, Option<Vec<u8>>, Vec<u8>, Option<Vec<u8>>),
+    /// cookie, error name, formatted message
+    /// (`sd_bus_message_new_method_errorf`).
+    Errorf(u32, Vec<u8>, Vec<u8>),
     /// A numeric basic value: type and its bits.
     Num(u8, u64),
     /// A string/object-path/signature value: type and its bytes.
@@ -703,6 +709,8 @@ fn oracle_cmd(ops: &[BOp]) -> String {
             BOp::Signal(d, p, i, m) => write!(s, "signal:{},{},{},{}", hex(p), hex(i), hex(m), opt_field(d)),
             BOp::Return(c) => write!(s, "return:{c}"),
             BOp::Error(c, n, msg) => write!(s, "error:{c},{},{}", hex(n), opt_field(msg)),
+            BOp::Synth(c, d, n, msg) => write!(s, "synth:{c},{},{},{}", opt_field(d), hex(n), opt_field(msg)),
+            BOp::Errorf(c, n, msg) => write!(s, "errorf:{c},{},{}", hex(n), hex(msg)),
             BOp::Num(t, v) => write!(s, "A{}:{v}", *t as char),
             BOp::Str(t, v) => write!(s, "A{}:{}", *t as char, hex(v)),
             BOp::Open(t, c) => write!(s, "O{}:{}", *t as char, hex(c)),
@@ -733,8 +741,9 @@ fn bcode(r: &Result<(), i32>) -> i32 {
 }
 
 /// The line the Rust `Builder` prints for a script, in the same shape as
-/// `bus-oracle build`.
-fn build_ours(ops: &[BOp]) -> String {
+/// `bus-oracle build`. `big` is the byte order the `Builder` is created
+/// with (the oracle always builds little-endian).
+fn build_ours(big: bool, ops: &[BOp]) -> String {
     let mut out = String::new();
     let mut b: Option<Builder> = None;
     let mut sealed = false;
@@ -747,10 +756,12 @@ fn build_ours(ops: &[BOp]) -> String {
             None => {
                 // The first op makes the message.
                 let made = match op {
-                    BOp::Call(d, p, i, m) => Builder::new_method_call(d.as_deref(), p, i.as_deref(), m),
-                    BOp::Signal(d, p, i, m) => Builder::new_signal_to(d.as_deref(), p, i, m),
-                    BOp::Return(c) => Builder::new_method_return(*c),
-                    BOp::Error(c, n, msg) => Builder::new_method_error(*c, n, msg.as_deref()),
+                    BOp::Call(d, p, i, m) => Builder::new_method_call(big, d.as_deref(), p, i.as_deref(), m),
+                    BOp::Signal(d, p, i, m) => Builder::new_signal_to(big, d.as_deref(), p, i, m),
+                    BOp::Return(c) => Builder::new_method_return(big, *c),
+                    BOp::Error(c, n, msg) => Builder::new_method_error(big, *c, n, msg.as_deref()),
+                    BOp::Synth(c, d, n, msg) => Builder::new_synthetic_error(big, *c, d.as_deref(), n, msg.as_deref()),
+                    BOp::Errorf(c, n, msg) => Builder::new_method_errorf(big, *c, n, msg),
                     _ => Err(22),
                 };
                 match made {
@@ -871,7 +882,7 @@ fn emit_seq(rng: &mut Rng, types: &[u8], ops: &mut Vec<BOp>, depth: usize) {
     }
 }
 
-fn gen_build(rng: &mut Rng) -> Vec<BOp> {
+fn gen_build(rng: &mut Rng, arrays: bool) -> Vec<BOp> {
     let mut ops = Vec::new();
     let kind = rng.below(4);
     let dest = if rng.chance(3) { Some(rng.pick::<[u8]>(B_SERVICES).to_vec()) } else { None };
@@ -893,9 +904,20 @@ fn gen_build(rng: &mut Rng) -> Vec<BOp> {
         }
     }
 
-    // The body. Now and then an append_array or append_strv, else a
-    // generated run of values of random single types.
-    if rng.chance(6) {
+    emit_body(rng, &mut ops, arrays);
+    ops.push(BOp::Seal(1 + rng.below(100_000) as u32));
+    ops
+}
+
+/// The body of a build script: now and then an append_array or
+/// append_strv, else a generated run of values of random single types.
+/// `arrays` allows the `append_array` branch; when false the body uses
+/// only `append_strv` and `append_basic`, whose values and lengths are
+/// all laid out by the builder in its byte order (`append_array` copies
+/// the caller's bytes verbatim, so its element values are not comparable
+/// across byte orders).
+fn emit_body(rng: &mut Rng, ops: &mut Vec<BOp>, arrays: bool) {
+    if arrays && rng.chance(6) {
         let t = *rng.pick::<u8>(&[&b'y', &b'n', &b'q', &b'i', &b'u', &b'x', &b't', &b'd']);
         let k = bus_signature::size(t).unwrap_or(1);
         let mut data = Vec::new();
@@ -915,9 +937,28 @@ fn gen_build(rng: &mut Rng) -> Vec<BOp> {
             let depth = 1 + rng.below(3);
             sig.extend_from_slice(&gen_single_nofd(rng, depth, false));
         }
-        emit_seq(rng, &sig, &mut ops, 3);
+        emit_seq(rng, &sig, ops, 3);
     }
+}
 
+/// A build script for the error constructors modelled with their strings:
+/// `bus_message_new_synthetic_error` and `sd_bus_message_new_method_errorf`.
+fn gen_error_build(rng: &mut Rng, arrays: bool) -> Vec<BOp> {
+    let mut ops = Vec::new();
+    // Error names are interface-shaped (`interface_name_is_valid`).
+    let name = rng.pick::<[u8]>(B_IFACES).to_vec();
+    if rng.chance(2) {
+        // A synthetic error: the cookie may be 0, the destination
+        // (`bus->unique_name`) and the message are each present or not.
+        let cookie = if rng.chance(4) { 0 } else { 1 + rng.below(100_000) as u32 };
+        let dest = if rng.chance(2) { Some(rng.pick::<[u8]>(B_SERVICES).to_vec()) } else { None };
+        let msg = if rng.chance(2) { Some(rng.pick::<[u8]>(B_STRINGS).to_vec()) } else { None };
+        ops.push(BOp::Synth(cookie, dest, name, msg));
+    } else {
+        let msg = rng.pick::<[u8]>(B_STRINGS).to_vec();
+        ops.push(BOp::Errorf(1 + rng.below(100_000) as u32, name, msg));
+    }
+    emit_body(rng, &mut ops, arrays);
     ops.push(BOp::Seal(1 + rng.below(100_000) as u32));
     ops
 }
@@ -940,9 +981,9 @@ fn blob_of(line: &str) -> Option<Case> {
 fn matches_upstream_on_built_messages() {
     let Some(oracle) = BusOracle::from_env(20000) else { return };
     let mut rng = Rng(oracle.seed ^ 0xb055_0004);
-    let scripts: Vec<Vec<BOp>> = (0..oracle.cases).map(|_| gen_build(&mut rng)).collect();
+    let scripts: Vec<Vec<BOp>> = (0..oracle.cases).map(|_| gen_build(&mut rng, true)).collect();
     let commands: Vec<String> = scripts.iter().map(|s| oracle_cmd(s)).collect();
-    let ours: Vec<String> = scripts.iter().map(|s| build_ours(s)).collect();
+    let ours: Vec<String> = scripts.iter().map(|s| build_ours(false, s)).collect();
     let sealed = ours.iter().filter(|l| l.contains(" | x")).count();
     eprintln!("built messages: {sealed} of {} sealed and serialized", ours.len());
     oracle.compare("bus messages, built", &commands, &ours);
@@ -954,11 +995,156 @@ fn built_messages_read_back() {
     // parser on both sides and compare, as the `parse` tests do.
     let Some(oracle) = BusOracle::from_env(20000) else { return };
     let mut rng = Rng(oracle.seed ^ 0xb055_0005);
-    let scripts: Vec<Vec<BOp>> = (0..oracle.cases).map(|_| gen_build(&mut rng)).collect();
+    let scripts: Vec<Vec<BOp>> = (0..oracle.cases).map(|_| gen_build(&mut rng, true)).collect();
     let build_commands: Vec<String> = scripts.iter().map(|s| oracle_cmd(s)).collect();
     let built = oracle.run(&build_commands.iter().map(|c| format!("{c}\n")).collect::<String>());
     assert_eq!(built.len(), build_commands.len());
     let cases: Vec<Case> = built.iter().filter_map(|l| blob_of(l)).collect();
     eprintln!("read-back: {} of {} messages sealed", cases.len(), scripts.len());
     compare(&oracle, "bus messages, built then read", &cases);
+}
+
+// ---- error constructors ----
+
+#[test]
+fn matches_upstream_on_error_constructors() {
+    // bus_message_new_synthetic_error and sd_bus_message_new_method_errorf,
+    // built with the same strings on both sides: byte-identical bytes.
+    let Some(oracle) = BusOracle::from_env(20000) else { return };
+    let mut rng = Rng(oracle.seed ^ 0xb055_0006);
+    let scripts: Vec<Vec<BOp>> = (0..oracle.cases).map(|_| gen_error_build(&mut rng, true)).collect();
+    let commands: Vec<String> = scripts.iter().map(|s| oracle_cmd(s)).collect();
+    let ours: Vec<String> = scripts.iter().map(|s| build_ours(false, s)).collect();
+    let synth = scripts.iter().filter(|s| matches!(s.first(), Some(BOp::Synth(..)))).count();
+    let sealed = ours.iter().filter(|l| l.contains(" | x")).count();
+    eprintln!("error messages: {synth} synthetic, {} errorf, {sealed} sealed", scripts.len() - synth);
+    oracle.compare("bus error messages, built", &commands, &ours);
+}
+
+#[test]
+fn built_error_messages_read_back() {
+    // Each side reads v263's synthetic/errorf bytes.
+    let Some(oracle) = BusOracle::from_env(20000) else { return };
+    let mut rng = Rng(oracle.seed ^ 0xb055_0007);
+    let scripts: Vec<Vec<BOp>> = (0..oracle.cases).map(|_| gen_error_build(&mut rng, true)).collect();
+    let build_commands: Vec<String> = scripts.iter().map(|s| oracle_cmd(s)).collect();
+    let built = oracle.run(&build_commands.iter().map(|c| format!("{c}\n")).collect::<String>());
+    assert_eq!(built.len(), build_commands.len());
+    let cases: Vec<Case> = built.iter().filter_map(|l| blob_of(l)).collect();
+    eprintln!("error read-back: {} of {} sealed", cases.len(), scripts.len());
+    compare(&oracle, "bus error messages, built then read", &cases);
+}
+
+#[test]
+fn matches_upstream_on_errno_constructors() {
+    // sd_bus_message_new_method_errno / _errnof derive the error name from
+    // an errno (sd_bus_error_set_errno, outside bus-message.c). v263 builds
+    // the message; we read its reply cookie, error name and message out
+    // with our own reader, rebuild from those with our constructor, and
+    // must get byte-identical bytes. Each side then reads v263's bytes too.
+    let Some(oracle) = BusOracle::from_env(20000) else { return };
+    let mut rng = Rng(oracle.seed ^ 0xb055_0008);
+    // A spread of errnos: const-translated, dynamically named and unknown.
+    const ERRNOS: &[i32] = &[1, 2, 5, 11, 12, 13, 22, 28, 38, 61, 95, 110, 111, 125, 200];
+    let mut commands = Vec::new();
+    let mut errnof = Vec::new();
+    for _ in 0..oracle.cases {
+        let cookie = 1 + rng.below(100_000) as u32;
+        let e = ERRNOS[rng.below(ERRNOS.len())];
+        if rng.chance(2) {
+            let msg = rng.pick::<[u8]>(B_STRINGS);
+            commands.push(format!("build errnof:{cookie},{e},{} seal:{cookie}", hex(msg)));
+            errnof.push(true);
+        } else {
+            commands.push(format!("build errno:{cookie},{e} seal:{cookie}"));
+            errnof.push(false);
+        }
+    }
+    let built = oracle.run(&commands.iter().map(|c| format!("{c}\n")).collect::<String>());
+    assert_eq!(built.len(), commands.len());
+
+    let mut rebuilt = 0;
+    let mut cases: Vec<Case> = Vec::new();
+    for (i, line) in built.iter().enumerate() {
+        let Some(case) = blob_of(line) else { continue };
+        // Read v263's message with our reader.
+        let Ok(m) = parse(case.blob.clone(), 0, false) else { continue };
+        let Some(name) = m.header_span(m.error_name).map(<[u8]>::to_vec) else { continue };
+        let cookie = m.reply_serial;
+        let message = m.error_message.map(|sp| m.body_span(sp).to_vec());
+        // Rebuild from the strings and compare the bytes.
+        let built_again = if errnof[i] {
+            Builder::new_method_errnof(false, cookie, &name, message.as_deref().unwrap_or(b""))
+        } else {
+            Builder::new_method_errno(false, cookie, &name, message.as_deref())
+        };
+        let mut b = built_again.expect("our errno constructor builds");
+        b.seal(cookie).expect("seal");
+        assert_eq!(b.into_blob(), case.blob, "errno rebuild differs at case {i}: {}", commands[i]);
+        rebuilt += 1;
+        cases.push(case);
+    }
+    eprintln!("errno constructors: {rebuilt} of {} rebuilt byte-identically", commands.len());
+    assert!(rebuilt > 0, "no errno messages were produced");
+    // Each side reads v263's bytes.
+    compare(&oracle, "bus errno messages, built then read", &cases);
+}
+
+// ---- big-endian output ----
+//
+// v263's builder marshals native-endian only (its append path writes host
+// byte order, and bus_message_remarshal() rebuilds native too), so there is
+// no v263 big-endian build to compare bytes against on a little-endian
+// host. Instead we build big-endian with our Builder and let v263's reader
+// (the `parse` command) read it: v263 must decode our big-endian message to
+// exactly the same values it decodes our (byte-identical-to-v263)
+// little-endian build to, and our own reader must agree.
+
+#[test]
+fn matches_upstream_on_big_endian_built_messages() {
+    let Some(oracle) = BusOracle::from_env(20000) else { return };
+    let mut rng = Rng(oracle.seed ^ 0xb055_0009);
+    // A mix of ordinary and error-constructor scripts.
+    let scripts: Vec<Vec<BOp>> =
+        (0..oracle.cases).map(|_| if rng.chance(3) { gen_error_build(&mut rng, false) } else { gen_build(&mut rng, false) }).collect();
+
+    // Build each script little-endian and big-endian with our Builder.
+    let le: Vec<String> = scripts.iter().map(|s| build_ours(false, s)).collect();
+    let be: Vec<String> = scripts.iter().map(|s| build_ours(true, s)).collect();
+
+    // The sealed pairs, as blobs.
+    let mut le_blobs: Vec<Case> = Vec::new();
+    let mut be_blobs: Vec<Case> = Vec::new();
+    for (l, b) in le.iter().zip(&be) {
+        if let (Some(lc), Some(bc)) = (blob_of(l), blob_of(b)) {
+            assert_eq!(bc.blob.first(), Some(&b'B'), "a big-endian build is not marked B");
+            assert_eq!(lc.blob.first(), Some(&b'l'), "a little-endian build is not marked l");
+            le_blobs.push(lc);
+            be_blobs.push(bc);
+        }
+    }
+    eprintln!("big-endian: {} of {} sealed in both orders", be_blobs.len(), scripts.len());
+    assert!(!be_blobs.is_empty());
+
+    // (1) v263 reads our big-endian bytes, and our reader agrees.
+    compare(&oracle, "bus messages, big endian built then read", &be_blobs);
+
+    // (2) v263 decodes our big-endian message to the same values as our
+    // little-endian build (which is byte-identical to v263's own build),
+    // once the endian marker in the parse line is normalised.
+    let le_cmd: String = le_blobs.iter().map(|c| format!("{}\n", command(c))).collect();
+    let be_cmd: String = be_blobs.iter().map(|c| format!("{}\n", command(c))).collect();
+    let le_parsed = oracle.run(&le_cmd);
+    let be_parsed = oracle.run(&be_cmd);
+    assert_eq!(le_parsed.len(), be_parsed.len());
+    let mut diffs = 0;
+    for (i, (lp, bp)) in le_parsed.iter().zip(&be_parsed).enumerate() {
+        if lp.replacen(" e=l ", " e=X ", 1) != bp.replacen(" e=B ", " e=X ", 1) {
+            diffs += 1;
+            if diffs <= 10 {
+                eprintln!("big-endian value mismatch at {i}:\nLE: {lp}\nBE: {bp}");
+            }
+        }
+    }
+    assert_eq!(diffs, 0, "{diffs} big-endian messages decode to different values than little-endian");
 }

@@ -350,6 +350,14 @@ static void do_parse(const char *a, const char *b, const char *c) {
  *   signal:PATH,IFACE,MEMBER,DEST   sd_bus_message_new_signal_to
  *   return:COOKIE                   sd_bus_message_new_method_return
  *   error:COOKIE,NAME,MSG           sd_bus_message_new_method_error
+ *   synth:COOKIE,DEST,NAME,MSG      bus_message_new_synthetic_error, with
+ *                                   bus->unique_name set to DEST (or NULL)
+ *   errorf:COOKIE,NAME,MSG          sd_bus_message_new_method_errorf with
+ *                                   the format "%s" and MSG its argument
+ *   errno:COOKIE,ERRNO              sd_bus_message_new_method_errno (ERRNO
+ *                                   decimal, no set error)
+ *   errnof:COOKIE,ERRNO,MSG         sd_bus_message_new_method_errnof with
+ *                                   the format "%s" and MSG its argument
  *   A<type>:VALUE                   sd_bus_message_append_basic; VALUE is
  *                                   decimal for a number, x<hex>/- for s,o,g
  *   O<type>:CONTENTS                sd_bus_message_open_container (a,v,r,e)
@@ -378,6 +386,19 @@ static bool nth_field(const char *s, unsigned i, char **ret, size_t *ret_len) {
         *ret = arg_bytes(tmp, ret_len);
         free(tmp);
         return true;
+}
+
+/* A sealed method call with this cookie, as a reply's target. */
+static int make_sealed_call(uint64_t cookie, sd_bus_message **ret) {
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *call = NULL;
+        int r = sd_bus_message_new_method_call(bus, &call, NULL, "/", NULL, "x");
+        if (r < 0)
+                return r;
+        r = sd_bus_message_seal(call, cookie, 0);
+        if (r < 0)
+                return r;
+        *ret = TAKE_PTR(call);
+        return 0;
 }
 
 static int build_new(sd_bus_message **m, const char *verb, const char *payload) {
@@ -415,6 +436,44 @@ static int build_new(sd_bus_message **m, const char *verb, const char *payload) 
                 e.name = name;
                 e.message = msg;
                 return sd_bus_message_new_method_error(call, m, &e);
+        }
+        if (streq(verb, "synth")) {
+                uint64_t cookie = strtoull(payload, NULL, 10);
+                nth_field(payload, 1, &dest, NULL);
+                nth_field(payload, 2, &name, NULL);
+                nth_field(payload, 3, &msg, NULL);
+                /* bus_message_new_synthetic_error() asserts the error is
+                 * set; an empty name would abort, so refuse it as our model
+                 * does (-EINVAL). */
+                if (!name || !*name)
+                        return -EINVAL;
+                sd_bus_error e = SD_BUS_ERROR_NULL;
+                e.name = name;
+                e.message = msg;
+                char *saved = bus->unique_name;
+                bus->unique_name = dest;
+                int r = bus_message_new_synthetic_error(bus, cookie, &e, m);
+                bus->unique_name = saved;
+                return r;
+        }
+        if (streq(verb, "errorf") || streq(verb, "errno") || streq(verb, "errnof")) {
+                _cleanup_(sd_bus_message_unrefp) sd_bus_message *call = NULL;
+                uint64_t cookie = strtoull(payload, NULL, 10);
+                int r = make_sealed_call(cookie, &call);
+                if (r < 0)
+                        return r;
+                if (streq(verb, "errorf")) {
+                        nth_field(payload, 1, &name, NULL);
+                        nth_field(payload, 2, &msg, NULL);
+                        return sd_bus_message_new_method_errorf(call, m, name, "%s", msg ?: "");
+                }
+                /* The errno is a decimal in the second field, not hex. */
+                const char *comma = strchr(payload, ',');
+                int err = comma ? atoi(comma + 1) : 0;
+                if (streq(verb, "errno"))
+                        return sd_bus_message_new_method_errno(call, m, err, NULL);
+                nth_field(payload, 2, &msg, NULL);
+                return sd_bus_message_new_method_errnof(call, m, err, "%s", msg ?: "");
         }
         return -EINVAL;
 }
